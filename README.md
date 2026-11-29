@@ -4,6 +4,8 @@
 
 当前版本：0.11.10。
 
+安卓版首版源码位于 [`android/`](android/README.md)，包含原生界面、后台播放、账号和单章下载；设计取舍见 [安卓版设计说明](android/DESIGN.md)。
+
 运行 `artifacts/winforms-x64-v0.11.10/BunnyU.exe`。保留整个目录，需要 .NET 10 Windows Desktop Runtime x64，播放库已包含。
 
 界面已从 WPF 迁移至 WinForms。主列表、下载内容及分类导航均为普通原生 ListBox，不包含表头或可展开节点；状态栏是 msctls_statusbar32。

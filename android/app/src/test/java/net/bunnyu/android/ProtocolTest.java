@@ -1,0 +1,104 @@
+package net.bunnyu.android;
+
+import static org.junit.Assert.*;
+
+import org.json.*;
+import org.junit.Test;
+
+public class ProtocolTest {
+  @Test
+  public void vipMetadataNeverGrantsPermission() throws Exception {
+    var c =
+        Protocol.chapter(
+            new JSONObject(
+                "{\"id\":1,\"is_vip\":1,\"soundInfo\":{\"name\":\"test\",\"url\":\"https://example.com/audio.mp3\"}}"));
+    assertTrue(c.locked());
+    assertFalse(c.downloadable());
+  }
+
+  @Test
+  public void trialIsClampedAndCannotBeDownloaded() throws Exception {
+    var c =
+        Protocol.chapter(
+            new JSONObject(
+                "{\"id\":1,\"is_free\":1,\"freeDuration\":60,\"soundInfo\":{\"duration\":30,\"url\":\"https://example.com/audio.mp3\"}}"));
+    assertTrue(c.trial());
+    assertEquals(30000, c.trialMs());
+    assertFalse(c.downloadable());
+  }
+
+  @Test
+  public void explicitPurchaseUnlocks() throws Exception {
+    var c =
+        Protocol.chapter(
+            new JSONObject(
+                "{\"id\":1,\"is_buyout\":1,\"has_buy\":1,\"url\":\"https://example.com/audio.mp3\"}"));
+    assertFalse(c.locked());
+    assertFalse(c.trial());
+    assertTrue(c.downloadable());
+  }
+
+  @Test
+  public void hlsIsPlayableButNotDownloadable() throws Exception {
+    var c =
+        Protocol.chapter(
+            new JSONObject(
+                "{\"id\":1,\"url_m3u8_normal\":\"https://example.com/a.m3u8?key=123\"}"));
+    assertFalse(c.url().isEmpty());
+    assertFalse(c.downloadable());
+  }
+
+  @Test
+  public void nestedLoginMustValidateEveryEnvelope() throws Exception {
+    var s =
+        Protocol.login(
+            new JSONObject(
+                "{\"code\":200,\"data\":{\"code\":0,\"data\":{\"id\":12,\"token\":\"test-token\"}}}"));
+    assertEquals(12, s.id());
+    assertThrows(
+        JSONException.class,
+        () ->
+            Protocol.login(
+                new JSONObject(
+                    "{\"code\":200,\"data\":{\"code\":403,\"data\":{\"id\":12,\"token\":\"test-token\"}}}")));
+  }
+
+  @Test
+  public void invalidAndDuplicateAlbumsAreRemoved() throws Exception {
+    assertEquals(1, Protocol.albums(new JSONArray("[{\"id\":1},{\"id\":1},{\"id\":0}]")).size());
+  }
+
+  @Test
+  public void rejectsNonHttpMedia() throws Exception {
+    var c = Protocol.chapter(new JSONObject("{\"id\":1,\"url\":\"file:///private/file.mp3\"}"));
+    assertEquals("", c.url());
+  }
+
+  @Test
+  public void decryptsExistingProtocolEnvelope() throws Exception {
+    byte[] iv = new byte[16];
+    javax.crypto.Cipher cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding");
+    cipher.init(
+        javax.crypto.Cipher.ENCRYPT_MODE,
+        new javax.crypto.spec.SecretKeySpec(
+            "7F7BA3C95B3689637B69183F8E6AC147".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+            "AES"),
+        new javax.crypto.spec.IvParameterSpec(iv));
+    byte[] encrypted =
+        cipher.doFinal(
+            "{\"url_mp3_normal\":\"https://example.com/audio.mp3\"}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    byte[] envelope = new byte[16 + encrypted.length];
+    System.arraycopy(encrypted, 0, envelope, 16, encrypted.length);
+    var c =
+        Protocol.chapter(
+            new JSONObject()
+                .put("id", 1)
+                .put(
+                    "soundInfo",
+                    new JSONObject()
+                        .put("urlBody", java.util.Base64.getEncoder().encodeToString(envelope))));
+    assertEquals("https://example.com/audio.mp3", c.url());
+    assertTrue(c.downloadable());
+  }
+}
