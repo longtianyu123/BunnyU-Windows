@@ -1,0 +1,11 @@
+// Emulator-only upgrade fixture. Never publish the resulting versionCode=0 APK.
+allprojects {
+    plugins.withId('com.android.application') {
+        androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+            variant.outputs.each { output ->
+                output.versionCode.set(0)
+                output.versionName.set('0.0.9')
+            }
+        }
+    }
+}

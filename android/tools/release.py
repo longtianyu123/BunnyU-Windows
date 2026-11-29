@@ -47,6 +47,16 @@ def main():
     gradle = (ROOT / 'app/build.gradle').read_text(encoding='utf-8')
     code = int(re.search(r'versionCode\s+(\d+)', gradle).group(1))
     version = re.search(r"versionName\s+'([^']+)'", gradle).group(1)
+    sdk = os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT')
+    if not sdk:
+        raise RuntimeError('Set ANDROID_HOME to validate the APK before signing its manifest.')
+    candidates = sorted((Path(sdk) / 'build-tools').glob('*/aapt.exe' if os.name == 'nt' else '*/aapt'))
+    if not candidates:
+        raise RuntimeError('Android SDK build-tools/aapt is required.')
+    metadata = subprocess.check_output([str(candidates[-1]), 'dump', 'badging', str(args.apk)]).decode('utf-8', errors='replace')
+    identity = re.search(r"package: name='([^']+)' versionCode='([^']+)' versionName='([^']+)'", metadata)
+    if not identity or identity.groups() != ('net.bunnyu.android', str(code), version) or 'application-debuggable' in metadata:
+        raise RuntimeError('APK identity/version does not match the release source, or APK is debuggable.')
     apk = args.apk.read_bytes()
     manifest = dict(versionCode=code, versionName=version, packageName='net.bunnyu.android', apkUrl=f'https://github.com/longtianyu123/BunnyU-Windows/releases/download/android-v{version}/BunnyU-Android-{version}.apk', size=len(apk), sha256=hashlib.sha256(apk).hexdigest(), notes=args.notes)
     payload = '\n'.join(str(manifest[k]) for k in ['versionCode', 'versionName', 'packageName', 'apkUrl', 'size', 'sha256', 'notes']).encode()

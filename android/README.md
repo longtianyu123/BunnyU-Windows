@@ -47,7 +47,8 @@ python tools/ui-smoke.py
 - 15 项 JVM 测试覆盖权限判断、试听时长、HLS 下载限制、嵌套登录响应校验、去重、地址解析、8 线程分段拼接、单线程回退、错误分段、篡改清单与错误哈希拒绝。
 - 2 项仪器测试覆盖 Android Keystore 存取清理，以及真实 Media3 播放服务的本地音频播放、1 秒试听截断、无 Activity 时定时暂停。
 - Lint 无错误；仍有国际化、主动返回焦点、导出媒体服务等提示。焦点恢复只由用户返回或关闭对话框触发；媒体服务拒绝非本应用且不受系统信任的控制器。
-- 真实接口已验证推荐、栏目、作品和章节加载、返回、空搜索校验、空手机号校验。
+- 真实接口已验证推荐、栏目、作品和章节加载、在线播放及暂停、返回、空搜索校验、空手机号校验。
+- 发布后的真实升级验证：同一发布签名的模拟旧版 `0.0.9 / versionCode=0` 启动后自动下载仓库 `0.1.0`，通过清单与 APK 校验，经过未知来源权限页及系统安装确认，安装后包管理器报告 `versionName=0.1.0 / versionCode=1`。首次通知权限也已实际触发。
 
 未验收：真实手机号验证码登录、会员账号实际权限、下载服务器行为、实体设备耳机/锁屏操作、TalkBack 及其他读屏完整流程、Android 8 与 Android 16 真机兼容性。测试通过不代表这些场景已完成验收。
 
@@ -65,6 +66,8 @@ python tools/release.py --apk app/build/outputs/apk/release/app-release.apk --ou
 ```
 
 `tools/release.py` 需要 Python 的 `cryptography` 包。首次初始化会建立本机密钥；迁移维护电脑必须恢复原密钥，不可重新生成替换现有发布身份。
+
+发布脚本还会读取 APK 的实际包名和版本，拒绝调试 APK 或与源码版本不匹配的包。`tools/upgrade-baseline.gradle` 仅用于模拟器升级验证，可用 `--init-script tools/upgrade-baseline.gradle` 构建模拟旧版；其产物绝不可发布，测试后应正常重新构建正式 APK。
 
 把 APK 命名为 `BunnyU-Android-版本号.apk`，与签名后的 `android-update.json` 一起上传到 `android-v版本号` Release。确认 APK 可下载后，再用新清单替换固定 `android-update` Release 中的同名资产。发布 Android Release 时使用 `--latest=false`，不要改变电脑版依赖的 Latest 发布。
 
