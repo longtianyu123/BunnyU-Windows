@@ -97,7 +97,7 @@ internal sealed class MainForm : Form
         };
         Text=_session is null?"兔U":"兔U - "+_session.DisplayName;Name="BunnyUMain";Font=new Font("Microsoft YaHei UI",10);AutoScaleMode=AutoScaleMode.Dpi;
         ClientSize=new Size(930,620);MinimumSize=new Size(680,460);StartPosition=FormStartPosition.CenterScreen;
-        _player=new Player(this,args.Contains("--self-test")){Quality=_preferences.PlaybackQuality};_player.Changed+=UpdatePlayback;
+        _player=new Player(this,args.Contains("--self-test")){Quality=_preferences.PlaybackQuality,Volume=_preferences.Volume};_player.Changed+=UpdatePlayback;
         _root=new TableLayoutPanel{Dock=DockStyle.Fill,ColumnCount=1,RowCount=4,Padding=new Padding(10),TabStop=false};
         _root.RowStyles.Add(new(SizeType.AutoSize));_root.RowStyles.Add(new(SizeType.AutoSize));_root.RowStyles.Add(new(SizeType.Percent,100));_root.RowStyles.Add(new(SizeType.Absolute,0));
         var searchRow=new TableLayoutPanel{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=2,TabStop=false,TabIndex=0};
@@ -209,7 +209,13 @@ internal sealed class MainForm : Form
         if(keyData==Keys.F8){ShowStatus();return true;}
         if(keyData==(Keys.Control|Keys.F)){_query.Focus();_query.SelectAll();return true;}
         if(keyData is (Keys.Control|Keys.Up) or (Keys.Control|Keys.Down))
-        {_player.Volume+=keyData==(Keys.Control|Keys.Up)?_preferences.VolumeStepPercent:-_preferences.VolumeStepPercent;Announce($"音量 {_player.Volume}%");return true;}
+        {
+            var previous=_player.Volume;
+            _player.Volume+=keyData==(Keys.Control|Keys.Up)?_preferences.VolumeStepPercent:-_preferences.VolumeStepPercent;
+            try{if(previous!=_player.Volume)_settings.SaveVolume(_player.Volume);Announce($"音量 {_player.Volume}%");}
+            catch(Exception ex){Announce($"音量 {_player.Volume}%，但未能记住音量："+Error(ex));}
+            return true;
+        }
         if(keyData==(Keys.Control|Keys.Space)){Toggle();return true;}
         if(keyData is Keys.Left or Keys.Right && !_query.ContainsFocus && !_statusDetails.ContainsFocus)
         {Announce(_player.SeekRelative(keyData==Keys.Right?5:-5)?_player.Progress:"当前不能调整进度。");return true;}
