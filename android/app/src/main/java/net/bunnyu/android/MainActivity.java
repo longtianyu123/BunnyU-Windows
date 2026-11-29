@@ -207,6 +207,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         handler::post);
 
     handler.post(tick);
+    if (api.session != null) syncAccountProfile(null, false);
     updates.firstRun();
     UpdateService.checkQuietly(
         this,
@@ -473,7 +474,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       s.rows.add(new Protocol.Entry("login", "登录账号", "", "", "action", new JSONObject()));
     } else {
       s.rows.add(
-          new Protocol.Entry("account", api.session.name(), "", "退出", "action", new JSONObject()));
+          new Protocol.Entry(
+              "account",
+              api.session.displayName(),
+              api.session.summarySubtitle(),
+              "详情",
+              "action",
+              new JSONObject()));
     }
     s.rows.add(new Protocol.Entry("history", "最近播放", "", "", "action", new JSONObject()));
     s.rows.add(new Protocol.Entry("downloads", "我的下载", "", "", "action", new JSONObject()));
@@ -501,6 +508,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     render(false);
     if ((route.equals("recommend") || route.equals("categories")) && !screen.loaded) {
       load(false);
+    } else if (route.equals("mine")
+        && api.session != null
+        && api.session.nickname().isEmpty()) {
+      syncAccountProfile(null, false);
     }
   }
 
@@ -812,25 +823,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       case "action" -> {
         switch (e.key()) {
           case "login" -> login();
-          case "account" ->
-              new AlertDialog.Builder(this)
-                  .setTitle("退出当前账号？")
-                  .setNegativeButton("取消", null)
-                  .setPositiveButton(
-                      "退出",
-                      (d, w) -> {
-                        cancel();
-                        credentials.clear();
-                        api.session = null;
-                        rootCache.remove("recommend");
-                        if (player != null) {
-                          player.stop();
-                          player.clearMediaItems();
-                        }
-                        refreshMine();
-                      })
-                  .setOnDismissListener(d -> restoreCurrent())
-                  .show();
+          case "account" -> showAccountDialog();
           case "downloads" -> openDownloads();
           case "history" -> openHistory();
           case "updates" -> updates.checkOrInstall(this::refreshMine);
@@ -1452,6 +1445,111 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         }
       };
 
+  private void syncAccountProfile(Runnable onUpdated, boolean notifyResult) {
+    Protocol.Session target = api.session;
+    if (target == null) return;
+    worker.submit(
+        () -> {
+          try {
+            Protocol.Session updated = api.fetchAccount(target);
+            runOnUiThread(
+                () -> {
+                  if (destroyed || api.session == null || api.session.id() != target.id()) return;
+                  api.session = updated;
+                  try {
+                    Protocol.Session saved = credentials.load();
+                    if (saved != null && saved.id() == updated.id()) {
+                      credentials.save(updated);
+                    }
+                  } catch (Exception ignored) {
+                  }
+                  refreshMine();
+                  if (onUpdated != null) onUpdated.run();
+                  if (notifyResult) toast("资料已更新");
+                });
+          } catch (Exception e) {
+            if (notifyResult) {
+              runOnUiThread(
+                  () -> toast(e.getMessage() == null ? "资料刷新失败" : e.getMessage()));
+            }
+          }
+        });
+  }
+
+  private String formatAccountDetails(Protocol.Session s) {
+    if (s == null) return "";
+    StringBuilder sb = new StringBuilder();
+    sb.append("账号名称：").append(s.displayName());
+    sb.append("\n账号 ID：").append(s.id());
+    String masked = s.maskedMobile();
+    if (!masked.isEmpty()) {
+      sb.append("\n手机号：").append(masked);
+    }
+    return sb.toString();
+  }
+
+  private void showAccountDialog() {
+    if (api.session == null) return;
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(22), dp(14), dp(22), dp(6));
+
+    TextView infoView = new TextView(this);
+    infoView.setText(formatAccountDetails(api.session));
+    infoView.setTextSize(15.5f);
+    infoView.setTextColor(INK);
+    infoView.setLineSpacing(dpF(6), 1f);
+    infoView.setFocusable(true);
+    box.addView(infoView);
+
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("账号信息")
+            .setView(box)
+            .setPositiveButton("关闭", null)
+            .setNeutralButton("刷新资料", null)
+            .setNegativeButton(
+                "退出登录",
+                (d, w) ->
+                    new AlertDialog.Builder(this)
+                        .setTitle("退出当前账号？")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton(
+                            "退出",
+                            (d2, w2) -> {
+                              cancel();
+                              credentials.clear();
+                              api.session = null;
+                              rootCache.remove("recommend");
+                              if (player != null) {
+                                player.stop();
+                                player.clearMediaItems();
+                              }
+                              refreshMine();
+                            })
+                        .show())
+            .setOnDismissListener(d -> restoreCurrent())
+            .create();
+    dialog.show();
+    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ACCENT);
+    dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(INK);
+    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(DANGER);
+
+    Runnable refreshDialogText =
+        () -> {
+          if (dialog.isShowing() && api.session != null) {
+            infoView.setText(formatAccountDetails(api.session));
+          }
+        };
+    dialog
+        .getButton(AlertDialog.BUTTON_NEUTRAL)
+        .setOnClickListener(v -> syncAccountProfile(refreshDialogText, true));
+
+    if (api.session.nickname().isEmpty() || api.session.maskedMobile().isEmpty()) {
+      syncAccountProfile(refreshDialogText, false);
+    }
+  }
+
   private void login() {
     LinearLayout form = new LinearLayout(this);
     form.setOrientation(LinearLayout.VERTICAL);
@@ -1576,7 +1674,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                                     "channel",
                                     "1",
                                     "deviceId",
-                                    api.device)));
+                                    api.device)),
+                            phone);
+                    if (session.nickname().isEmpty()) {
+                      try {
+                        session = api.fetchAccount(session);
+                      } catch (Exception ignored) {
+                      }
+                    }
                   } else {
                     Object response =
                         api.post(

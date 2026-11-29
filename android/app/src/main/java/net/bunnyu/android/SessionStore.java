@@ -37,7 +37,12 @@ final class SessionStore {
     Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
     c.init(Cipher.ENCRYPT_MODE, key());
     String value =
-        new JSONObject().put("id", s.id()).put("token", s.token()).put("name", s.name()).toString();
+        new JSONObject()
+            .put("id", s.id())
+            .put("token", s.token())
+            .put("mobile", s.mobile())
+            .put("name", s.nickname())
+            .toString();
     String encrypted =
         Base64.getEncoder().encodeToString(c.getIV())
             + ":"
@@ -54,7 +59,7 @@ final class SessionStore {
       String[] parts = raw.split(":");
       Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
       c.init(
-          Cipher.DECRYPT_MODE,
+          BdDecryptMode(),
           key(),
           new GCMParameterSpec(128, Base64.getDecoder().decode(parts[0])));
       JSONObject o =
@@ -62,11 +67,19 @@ final class SessionStore {
               new String(
                   c.doFinal(Base64.getDecoder().decode(parts[1])),
                   java.nio.charset.StandardCharsets.UTF_8));
-      return new Protocol.Session(o.getLong("id"), o.getString("token"), o.getString("name"));
+      return new Protocol.Session(
+          o.getLong("id"),
+          o.getString("token"),
+          o.optString("mobile", ""),
+          o.optString("nickname", o.optString("name", "")));
     } catch (Exception e) {
       clear();
       return null;
     }
+  }
+
+  private static int BdDecryptMode() {
+    return Cipher.DECRYPT_MODE;
   }
 
   void clear() {

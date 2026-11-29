@@ -53,8 +53,29 @@ public class ProtocolTest {
     var s =
         Protocol.login(
             new JSONObject(
-                "{\"code\":200,\"data\":{\"code\":0,\"data\":{\"id\":12,\"token\":\"test-token\"}}}"));
+                "{\"code\":200,\"data\":{\"code\":0,\"data\":{\"id\":12,\"token\":\"test-token\"}}}"),
+            "13800138000");
     assertEquals(12, s.id());
+    assertEquals("138****8000", s.displayName());
+    assertEquals("ID 12", s.summarySubtitle());
+
+    var legacy = new Protocol.Session(12, "test-token", "", "已登录");
+    assertEquals("用户 12", legacy.displayName());
+    var enriched =
+        Protocol.account(
+            new JSONObject(
+                "{\"code\":200,\"data\":{\"code\":0,\"data\":{\"user_id\":12,\"nickname\":\"听友小兔\",\"mobile\":\"13800138000\"}}}"),
+            legacy);
+    assertEquals("听友小兔", enriched.displayName());
+    assertEquals("138****8000 · ID 12", enriched.summarySubtitle());
+
+    assertThrows(
+        JSONException.class,
+        () ->
+            Protocol.account(
+                new JSONObject("{\"code\":0,\"data\":{\"id\":99,\"nickname\":\"其他账号\"}}"),
+                legacy));
+
     assertThrows(
         JSONException.class,
         () ->

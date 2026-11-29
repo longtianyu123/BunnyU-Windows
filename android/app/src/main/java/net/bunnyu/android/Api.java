@@ -30,26 +30,32 @@ public final class Api {
   }
 
   JSONObject get(String url) throws Exception {
-    return request(url, null);
+    return request(url, null, session);
   }
 
   JSONObject post(String path, Map<String, String> fields) throws Exception {
-    return request(AUTH + path, fields);
+    return request(AUTH + path, fields, null);
   }
 
-  JSONObject request(String url, Map<String, String> fields) throws Exception {
+  Protocol.Session fetchAccount(Protocol.Session target) throws Exception {
+    JSONObject root =
+        request(AUTH + "v1/user/info/" + target.id() + "?userId=" + target.id(), null, target);
+    return Protocol.account(root, target);
+  }
+
+  JSONObject request(String url, Map<String, String> fields, Protocol.Session auth)
+      throws Exception {
     HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
     c.setConnectTimeout(15000);
     c.setReadTimeout(20000);
     c.setInstanceFollowRedirects(false);
     c.setRequestProperty("Accept", "application/json");
-    c.setRequestProperty("User-Agent", "BunnyUAndroid/0.1");
+    c.setRequestProperty("User-Agent", "BunnyUAndroid/0.2");
     c.setRequestProperty("platform", "Android");
     c.setRequestProperty("version", "2.9.7");
     c.setRequestProperty("device", "BunnyU Android");
     c.setRequestProperty("Android-Id", device);
-    Protocol.Session s = session;
-    if (s != null && fields == null) c.setRequestProperty("Authorization", s.token());
+    if (auth != null && fields == null) c.setRequestProperty("Authorization", auth.token());
     try {
       if (fields != null) {
         String boundary = "----bunny-form-" + UUID.randomUUID().toString().replace("-", "");
