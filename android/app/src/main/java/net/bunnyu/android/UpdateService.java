@@ -12,9 +12,46 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class UpdateService extends Service {
   private static final String CHANNEL = "bunnyu_updates";
   private static final int NOTIFICATION = 200;
+  private static final AtomicBoolean CHECKING = new AtomicBoolean();
   private final ExecutorService worker = Executors.newSingleThreadExecutor();
   private final AtomicBoolean running = new AtomicBoolean();
   private long lastProgress;
+
+  /** Quietly checks manifest in background; starts foreground download only if an update exists. */
+  public static void checkQuietly(Context context, Runnable onFinished) {
+    Context app = context.getApplicationContext();
+    if (!CHECKING.compareAndSet(false, true)) return;
+    Executors.newSingleThreadExecutor()
+        .execute(
+            () -> {
+              try {
+                UpdateManifest release = null;
+                for (String url : UpdateManifest.channels(UpdateManifest.CHANNEL)) {
+                  try {
+                    String json = UpdateTransfer.manifest(url + "?t=" + System.currentTimeMillis());
+                    release = UpdateManifest.parse(json);
+                    break;
+                  } catch (Exception ignored) {
+                  }
+                }
+                if (release != null) {
+                  if (release.versionCode() > installed(app)) {
+                    start(app);
+                  } else {
+                    app.getSharedPreferences("updater", 0)
+                        .edit()
+                        .remove("readyManifest")
+                        .putString("status", "当前已是最新版本 " + release.versionName())
+                        .apply();
+                  }
+                }
+              } catch (Exception ignored) {
+              } finally {
+                CHECKING.set(false);
+                if (onFinished != null) onFinished.run();
+              }
+            });
+  }
 
   public static void start(Context context) {
     context.startForegroundService(new Intent(context, UpdateService.class));
@@ -25,6 +62,16 @@ public final class UpdateService extends Service {
     return Build.VERSION.SDK_INT >= 28 ? info.getLongVersionCode() : info.versionCode;
   }
 
+  public static String installedName(Context context) {
+    try {
+      String v =
+          context.getPackageManager().getPackageInfo(context.getPackageName(), 0).versionName;
+      return v == null ? "" : v;
+    } catch (Exception e) {
+      return "";
+    }
+  }
+
   private Notification notification(String text, int progress) {
     Intent open = new Intent(this, MainActivity.class).putExtra("showUpdates", true);
     PendingIntent pending =
@@ -33,7 +80,7 @@ public final class UpdateService extends Service {
     Notification.Builder b =
         new Notification.Builder(this, CHANNEL)
             .setSmallIcon(net.bunnyu.android.R.drawable.ic_bunny)
-            .setContentTitle("兔U软件更新")
+            .setContentTitle("兔U更新")
             .setContentText(text)
             .setContentIntent(pending)
             .setOnlyAlertOnce(true)
@@ -49,15 +96,15 @@ public final class UpdateService extends Service {
         new NotificationChannel(CHANNEL, "软件更新", NotificationManager.IMPORTANCE_LOW));
     if (Build.VERSION.SDK_INT >= 29)
       startForeground(
-          NOTIFICATION, notification("正在检查更新", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-    else startForeground(NOTIFICATION, notification("正在检查更新", 0));
+          NOTIFICATION, notification("正在下载更新", 0), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+    else startForeground(NOTIFICATION, notification("正在下载更新", 0));
     if (running.compareAndSet(false, true))
       worker.submit(
           () -> {
             try {
               check();
             } catch (Exception e) {
-              state("检查或下载失败，可在我的 → 软件更新重试：" + e.getMessage());
+              state("更新下载失败，请稍后重试");
             } finally {
               running.set(false);
               stopForeground(STOP_FOREGROUND_REMOVE);
@@ -72,7 +119,6 @@ public final class UpdateService extends Service {
   }
 
   private void check() throws Exception {
-    state("正在通过代理检查更新…");
     UpdateManifest release = null;
     String raw = null;
     Exception failure = null;
@@ -87,9 +133,9 @@ public final class UpdateService extends Service {
         failure = e;
       }
     }
-    if (release == null) throw new IOException("代理及直连通道均不可用", failure);
+    if (release == null) throw new IOException("更新通道暂不可用", failure);
     if (release.versionCode() <= installed(this)) {
-      state("已是最新版本 " + release.versionName());
+      state("当前已是最新版本 " + release.versionName());
       getSharedPreferences("updater", 0).edit().remove("readyManifest").apply();
       return;
     }
@@ -107,7 +153,7 @@ public final class UpdateService extends Service {
     final UpdateManifest expected = release;
     for (String url : UpdateManifest.channels(release.apkUrl())) {
       try {
-        state("发现 " + release.versionName() + "，正在自动下载（最多 8 线程）…");
+        state("正在下载 " + release.versionName());
         int threads =
             UpdateTransfer.download(
                 url,
@@ -120,7 +166,7 @@ public final class UpdateService extends Service {
                     if (time - lastProgress < 500 && done < expected.size()) return;
                     lastProgress = time;
                     int percent = (int) (done * 100 / expected.size());
-                    state("正在下载 " + expected.versionName() + "：" + percent + "%");
+                    state("正在下载 " + expected.versionName() + " " + percent + "%");
                     getSystemService(NotificationManager.class)
                         .notify(
                             NOTIFICATION, notification("正在下载 " + expected.versionName(), percent));
@@ -137,17 +183,17 @@ public final class UpdateService extends Service {
         if (part.exists()) part.delete();
       }
     }
-    throw new IOException("所有下载通道均失败，请稍后重试", failure);
+    throw new IOException("下载更新失败", failure);
   }
 
   private void ready(String raw, UpdateManifest release) {
     getSharedPreferences("updater", 0)
         .edit()
         .putString("readyManifest", raw)
-        .putString("status", "新版 " + release.versionName() + " 已下载并验证，等待系统安装确认")
+        .putString("status", "新版本 " + release.versionName() + " 已就绪")
         .apply();
     getSystemService(NotificationManager.class)
-        .notify(201, notification("新版 " + release.versionName() + " 已就绪，点击安装", -1));
+        .notify(201, notification("新版本 " + release.versionName() + " 已就绪，点击安装", -1));
   }
 
   static void verifyPackage(Context context, File apk, UpdateManifest release) throws Exception {
@@ -189,7 +235,7 @@ public final class UpdateService extends Service {
   @Override
   public void onTimeout(int startId, int fgsType) {
     worker.shutdownNow();
-    state("系统已暂停更新下载，请下次启动重试");
+    state("更新下载已暂停");
     stopForeground(STOP_FOREGROUND_REMOVE);
     stopSelf();
   }

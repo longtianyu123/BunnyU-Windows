@@ -11,10 +11,17 @@ import org.json.*;
 public final class Protocol {
   public record Session(long id, String token, String name) {}
 
-  public record Entry(String key, String title, String subtitle, String kind, JSONObject raw) {
+  public record Entry(
+      String key, String title, String subtitle, String meta, String kind, JSONObject raw) {
+    public Entry(String key, String title, String subtitle, String kind, JSONObject raw) {
+      this(key, title, subtitle, "", kind, raw);
+    }
+
     @Override
     public String toString() {
-      return title + (subtitle.isEmpty() ? "" : "\n" + subtitle);
+      return title
+          + (subtitle.isEmpty() ? "" : "\n" + subtitle)
+          + (meta.isEmpty() ? "" : " " + meta);
     }
   }
 
@@ -25,7 +32,8 @@ public final class Protocol {
       String download,
       boolean restricted,
       boolean unlocked,
-      long trialMs) {
+      long trialMs,
+      long durationSec) {
     public boolean locked() {
       return restricted && !unlocked && trialMs <= 0;
     }
@@ -38,8 +46,14 @@ public final class Protocol {
       return !locked() && !trial() && !download.isEmpty();
     }
 
-    public String access() {
-      return locked() ? "需购买或会员权限" : trial() ? "试听 " + trialMs / 1000 + " 秒" : "可播放";
+    public String badge() {
+      if (locked()) return "未解锁";
+      if (trial()) return "试听";
+      if (durationSec <= 0) return "";
+      long mins = durationSec / 60, secs = durationSec % 60;
+      return mins >= 60
+          ? String.format(Locale.ROOT, "%d:%02d:%02d", mins / 60, mins % 60, secs)
+          : String.format(Locale.ROOT, "%d:%02d", mins, secs);
     }
   }
 
@@ -126,7 +140,7 @@ public final class Protocol {
     boolean unlocked =
         truth(item, "can_play_full") || truth(item, "has_buy") || truth(item, "is_purchased");
     long trial = Math.max(0, number(item, "freeDuration", "free_duration"));
-    long duration = number(sound, "duration");
+    long duration = Math.max(0, number(sound, "duration"));
     if (duration > 0) trial = Math.min(trial, duration);
     List<JSONObject> sources = new ArrayList<>(List.of(item, sound));
     String original = "";
@@ -158,7 +172,8 @@ public final class Protocol {
         download,
         restricted,
         unlocked,
-        trial * 1000);
+        trial * 1000,
+        duration);
   }
 
   static String find(List<JSONObject> sources, boolean direct, String... keys) {

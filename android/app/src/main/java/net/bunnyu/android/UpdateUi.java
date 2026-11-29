@@ -6,6 +6,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
+import android.widget.Toast;
 import java.io.File;
 
 final class UpdateUi {
@@ -21,32 +22,23 @@ final class UpdateUi {
   void firstRun() {
     var settings = activity.getSharedPreferences("settings", 0);
     if (settings.getBoolean("permissionsExplained", false)) return;
-    new AlertDialog.Builder(activity)
-        .setTitle("首次使用设置")
-        .setMessage("兔U需要通知权限，用于显示播放、下载和更新状态。自动下载新版后，还需要允许本应用安装更新。无需通讯录、麦克风、定位或所有文件权限。")
-        .setPositiveButton(
-            "开始设置",
-            (d, w) -> {
-              settings.edit().putBoolean("permissionsExplained", true).apply();
-              if (Build.VERSION.SDK_INT >= 33
-                  && activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                      != PackageManager.PERMISSION_GRANTED)
-                activity.requestPermissions(
-                    new String[] {android.Manifest.permission.POST_NOTIFICATIONS},
-                    NOTIFICATION_PERMISSION);
-              else explainInstallPermission();
-            })
-        .setNegativeButton(
-            "稍后设置", (d, w) -> settings.edit().putBoolean("permissionsExplained", true).apply())
-        .show();
+    settings.edit().putBoolean("permissionsExplained", true).apply();
+    if (Build.VERSION.SDK_INT >= 33
+        && activity.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED) {
+      activity.requestPermissions(
+          new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+    } else {
+      explainInstallPermission();
+    }
   }
 
   void explainInstallPermission() {
     if (activity.getPackageManager().canRequestPackageInstalls()) return;
     new AlertDialog.Builder(activity)
-        .setTitle("允许安装兔U更新")
-        .setMessage("请在系统页面开启“允许来自此来源的应用”。此权限只用于安装已验证的兔U新版，每次安装仍由系统请你确认。")
-        .setPositiveButton("前往设置", (d, w) -> openInstallSettings())
+        .setTitle("允许安装更新")
+        .setMessage("用于安装自动下载的新版本。")
+        .setPositiveButton("去开启", (d, w) -> openInstallSettings())
         .setNegativeButton("稍后", null)
         .show();
   }
@@ -59,7 +51,7 @@ final class UpdateUi {
               Uri.parse("package:" + activity.getPackageName())),
           INSTALL_PERMISSION);
     } catch (ActivityNotFoundException e) {
-      showError("系统未提供此设置页，请在系统设置中允许兔U安装未知应用。");
+      toast("请在系统设置中允许安装未知应用");
     }
   }
 
@@ -67,7 +59,16 @@ final class UpdateUi {
     if (waitingInstall) {
       waitingInstall = false;
       if (activity.getPackageManager().canRequestPackageInstalls()) install();
-      else showError("尚未允许安装，下载的新版已保留，可稍后再安装。");
+    }
+  }
+
+  boolean hasReadyUpdate() {
+    String raw = activity.getSharedPreferences("updater", 0).getString("readyManifest", "");
+    if (raw.isEmpty()) return false;
+    try {
+      return UpdateManifest.parse(raw).versionCode() > UpdateService.installed(activity);
+    } catch (Exception e) {
+      return false;
     }
   }
 
@@ -79,29 +80,37 @@ final class UpdateUi {
       UpdateManifest m = UpdateManifest.parse(raw);
       if (m.versionCode() <= UpdateService.installed(activity)) return;
       new AlertDialog.Builder(activity)
-          .setTitle("新版已下载：" + m.versionName())
-          .setMessage(m.notes() + "\n\n安装包已校验。点击安装后请完成系统确认。")
-          .setPositiveButton("安装新版", (d, w) -> install())
+          .setTitle("发现新版本 " + m.versionName())
+          .setMessage(m.notes())
+          .setPositiveButton("安装", (d, w) -> install())
           .setNegativeButton("稍后", null)
           .show();
-    } catch (Exception e) {
-      showError("更新信息校验失败，请重新检查更新。");
+    } catch (Exception ignored) {
     }
   }
 
-  void show() {
-    var prefs = activity.getSharedPreferences("updater", 0);
-    AlertDialog.Builder dialog =
-        new AlertDialog.Builder(activity)
-            .setTitle("软件更新")
-            .setMessage(
-                prefs.getString("status", "每次启动自动检查，发现新版后自动下载。")
-                    + "\n\n代理优先，最多 8 线程；签名与 SHA-256 双重校验。")
-            .setNegativeButton("关闭", null)
-            .setNeutralButton("重新检查", (d, w) -> UpdateService.start(activity));
-    if (!prefs.getString("readyManifest", "").isEmpty())
-      dialog.setPositiveButton("安装新版", (d, w) -> install());
-    dialog.show();
+  void checkOrInstall(Runnable onStateChanged) {
+    if (hasReadyUpdate()) {
+      install();
+      return;
+    }
+    UpdateService.checkQuietly(
+        activity,
+        () ->
+            activity.runOnUiThread(
+                () -> {
+                  if (activity.isFinishing()) return;
+                  if (onStateChanged != null) onStateChanged.run();
+                  if (hasReadyUpdate()) {
+                    maybePrompt();
+                  } else {
+                    String status =
+                        activity
+                            .getSharedPreferences("updater", 0)
+                            .getString("status", "当前已是最新版本");
+                    toast(status);
+                  }
+                }));
   }
 
   private void install() {
@@ -132,23 +141,19 @@ final class UpdateUi {
                                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                         activity.startActivity(install);
                       } catch (Exception e) {
-                        showError("无法打开系统安装器，请检查安装权限。");
+                        toast("无法打开系统安装器");
                       }
                     });
               } catch (Exception e) {
-                activity.runOnUiThread(() -> showError("无法安装：" + e.getMessage()));
+                activity.runOnUiThread(() -> toast("安装包校验未通过，正在重新获取"));
+                UpdateService.start(activity);
               }
             },
             "bunny-update-verify")
         .start();
   }
 
-  private void showError(String text) {
-    if (!activity.isFinishing())
-      new AlertDialog.Builder(activity)
-          .setTitle("软件更新")
-          .setMessage(text)
-          .setPositiveButton("知道了", null)
-          .show();
+  private void toast(String text) {
+    if (!activity.isFinishing()) Toast.makeText(activity, text, Toast.LENGTH_SHORT).show();
   }
 }
