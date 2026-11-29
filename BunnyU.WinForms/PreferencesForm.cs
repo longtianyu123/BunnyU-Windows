@@ -5,7 +5,7 @@ namespace BunnyU.WinForms;
 
 internal sealed class PreferencesForm:Form
 {
-    private readonly PlainListBox _categories=new(){AccessibleName="设置分类",TabIndex=0};
+    private readonly TreeView _categories=new(){AccessibleName="设置分类",TabIndex=0,TabStop=true,Dock=DockStyle.Fill,HideSelection=false};
     private readonly Panel _pages=new(){Dock=DockStyle.Fill,TabStop=false,TabIndex=1};
     private readonly TableLayoutPanel _general=new(){Dock=DockStyle.Fill,ColumnCount=1,RowCount=6,Padding=new(12),TabStop=false,TabIndex=0,AutoScroll=true};
     private readonly TableLayoutPanel _playback=new(){Dock=DockStyle.Fill,ColumnCount=1,RowCount=6,Padding=new(12),TabStop=false,TabIndex=0,AutoScroll=true};
@@ -16,7 +16,7 @@ internal sealed class PreferencesForm:Form
     private readonly ComboBox _concurrent=new(){DropDownStyle=ComboBoxStyle.DropDownList,Dock=DockStyle.Top,AccessibleName="同时下载任务数",TabIndex=1};
     private readonly Label _message=new(){AutoSize=true,TabStop=false,Dock=DockStyle.Fill};
     private readonly DownloadSettings _settings;
-    private bool PlaybackSelected=>_categories.SelectedIndex==1;
+    private bool PlaybackSelected=>_categories.SelectedNode?.Name=="playback";
     public PreferencesForm(DownloadSettings settings)
     {
         _settings=settings;Text="设置";Font=new Font("Microsoft YaHei UI",10);AutoScaleMode=AutoScaleMode.Dpi;
@@ -26,7 +26,7 @@ internal sealed class PreferencesForm:Form
         var split=new SplitContainer{Dock=DockStyle.Fill,TabStop=false,TabIndex=0,Size=new(740,260),SplitterDistance=170,Panel1MinSize=120,Panel2MinSize=330};
         split.Panel1.TabStop=false;split.Panel1.TabIndex=0;split.Panel2.TabStop=false;split.Panel2.TabIndex=1;
         split.Panel1.Controls.Add(_categories);split.Panel2.Controls.Add(_pages);layout.Controls.Add(split,0,0);
-        _categories.Items.Add("常规");_categories.Items.Add("播放");
+        _categories.Nodes.Add(new TreeNode("常规"){Name="general"});_categories.Nodes.Add(new TreeNode("播放"){Name="playback"});
         for(var i=0;i<6;i++)_general.RowStyles.Add(new(SizeType.AutoSize));
         _general.Controls.Add(_sound,0,0);
         _general.Controls.Add(new Label{Text="同时下载任务数",AutoSize=true,TabStop=false,Margin=new(3,12,3,3)},0,1);
@@ -56,7 +56,7 @@ internal sealed class PreferencesForm:Form
         var save=new Button{Text="保存",AccessibleName="保存",AutoSize=true,TabIndex=0};
         var cancel=new Button{Text="取消",AccessibleName="取消",AutoSize=true,TabIndex=1,DialogResult=DialogResult.Cancel};
         buttons.Controls.AddRange([save,cancel]);layout.Controls.Add(buttons,0,2);Controls.Add(layout);CancelButton=cancel;
-        _categories.SelectedIndexChanged+=(_,_)=>ShowPage();_categories.SelectedIndex=0;ShowPage();
+        _categories.AfterSelect+=(_,_)=>ShowPage();_categories.SelectedNode=_categories.Nodes[0];ShowPage();
         browse.Click+=(_,_)=>{
             using var dialog=new FolderBrowserDialog{Description="选择下载保存文件夹",UseDescriptionForTitle=true,SelectedPath=Directory.Exists(_directory.Text)?_directory.Text:""};
             if(dialog.ShowDialog(this)==DialogResult.OK)_directory.Text=dialog.SelectedPath;
@@ -84,7 +84,7 @@ internal sealed class PreferencesForm:Form
         }
         catch(Exception ex){_message.Text=MainForm.Error(ex);_message.AccessibilityObject.RaiseAutomationNotification(AutomationNotificationKind.Other,AutomationNotificationProcessing.ImportantMostRecent,_message.Text);}
     }
-    internal PlainListBox TestCategories=>_categories;
+    internal TreeView TestCategories=>_categories;
     internal CheckBox TestSound=>_sound;
     internal ComboBox TestStep=>_step;
     internal ComboBox TestConcurrent=>_concurrent;

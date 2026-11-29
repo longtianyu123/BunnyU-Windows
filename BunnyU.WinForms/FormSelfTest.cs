@@ -46,12 +46,12 @@ internal static class FormSelfTest
                 using(var preferences=new PreferencesForm(settings))
                 {
                     _=preferences.TestCategories.Handle;
-                    Check(preferences.TestCategories.Items.Cast<string>().SequenceEqual(new[]{"常规","播放"}),"preferences uses exactly general and playback tree nodes");
-                    preferences.TestCategories.SelectedIndex=1;
+                    Check(preferences.TestCategories.Nodes.Cast<TreeNode>().Select(n=>n.Text).SequenceEqual(new[]{"常规","播放"}),"preferences uses exactly general and playback tree nodes");
+                    preferences.TestCategories.SelectedNode=preferences.TestCategories.Nodes[1];
                     Check(preferences.TestPlaybackSelected&&preferences.TestStep.DropDownStyle==ComboBoxStyle.DropDownList&&preferences.TestStep.Items.Count==100,"playback node exposes a native percentage selection combo");
                     preferences.TestStep.SelectedIndex=11;preferences.TestSound.Checked=true;
                     Check(preferences.TestConcurrent.Items.Count==5&&preferences.TestConcurrent.DropDownStyle==ComboBoxStyle.DropDownList,"simultaneous downloads uses a one-to-five combo");preferences.TestConcurrent.SelectedIndex=4;
-                    preferences.TestCategories.SelectedIndex=0;
+                    preferences.TestCategories.SelectedNode=preferences.TestCategories.Nodes[0];
                     Check(!preferences.TestPlaybackSelected&&preferences.TestStep.SelectedIndex==11&&!File.Exists(settings.FilePath),"tree navigation preserves edits without writing configuration");
                     preferences.TestSave();Check(settings.LoadPreferences().VolumeStepPercent==12&&settings.LoadPreferences().DownloadCompleteSound&&settings.LoadPreferences().ConcurrentDownloads==5,"save applies both preference pages together");
                 }

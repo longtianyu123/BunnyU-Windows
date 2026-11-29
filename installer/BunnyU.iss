@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-#define AppVersion "0.11.9"
+#define AppVersion "0.11.10"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\artifacts\winforms-x64-v" + AppVersion
