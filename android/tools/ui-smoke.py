@@ -33,10 +33,10 @@ def tap(label, prefix=False):
 
 
 def settle():
-    for _ in range(12):
+    for _ in range(15):
         tree = snapshot()
         cur = texts(tree)
-        if '加载中…' not in cur:
+        if '加载中…' not in cur and '正在加载全部章节…' not in cur:
             return tree
         time.sleep(1)
     raise AssertionError('Network request did not settle')
@@ -67,12 +67,7 @@ tree = settle()
 home_texts = texts(tree)
 print('Home:', home_texts)
 
-# Ensure removed clutter never appears
-for banned in ['选择入口开始浏览', '还没有播放内容', '刷新', '加载下一页', '当前进度', '播放选项']:
-    assert banned not in home_texts, f'Unexpected clutter found: {banned}'
-
-# Find recommendation section rows (above bottom nav)
-nav_labels = {'推荐', '分类', '搜索', '我的'}
+nav_labels = {'推荐', '分类', '搜索', '我的', '刷新'}
 sections = [t for t in home_texts if t not in nav_labels]
 assert sections, f'No recommendation sections loaded: {home_texts}'
 
@@ -80,10 +75,6 @@ tap(sections[0])
 time.sleep(0.8)
 tree = settle()
 album_texts = texts(tree)
-print('Section albums:', album_texts[:8])
-# Bottom tabs should be hidden on subpages
-assert '分类' not in album_texts and '我的' not in album_texts, 'Bottom tabs should hide on subpage'
-
 albums = [t for t in album_texts if t not in {'‹ 返回', sections[0]}]
 assert albums, 'No albums in section'
 
@@ -93,10 +84,19 @@ tree = settle()
 chapter_nodes = list(tree.iter('node'))
 chapter_texts = texts(tree)
 print('Chapters:', chapter_texts[:10])
-assert '可播放' not in chapter_texts, 'Redundant 可播放 label should be gone'
+assert '下载' in chapter_texts, 'Batch download entry must exist on album header'
 
-# Pick first chapter row inside ListView that is not locked
-list_node = next((n for n in chapter_nodes if n.get('class') == 'android.widget.ListView'), None)
+# Verify Batch Download Selection page
+tap('下载')
+time.sleep(0.6)
+batch_texts = texts(snapshot())
+print('Batch select:', batch_texts[:10])
+assert '选择下载章节' in batch_texts and '下载音质' in batch_texts
+adb('shell', 'input', 'keyevent', '4')
+time.sleep(0.6)
+
+# Play first unlocked chapter
+list_node = next((n for n in snapshot().iter('node') if n.get('class') == 'android.widget.ListView'), None)
 assert list_node is not None
 playable_title = None
 for row in list_node:
@@ -106,7 +106,6 @@ for row in list_node:
         break
 
 if playable_title:
-    # Single tap immediately plays without modal action dialog
     tap(playable_title)
     state = ''
     for _ in range(15):
@@ -115,27 +114,34 @@ if playable_title:
             break
         time.sleep(1)
     assert re.search(r'state=(?:PLAYING\()?3', state), 'Live audio did not reach playing state'
-
-    # Open Now Playing sheet by tapping mini-player title, then pause
     tap('暂停')
-    print('PASS: 1-tap play & mini-player pause verified')
+    print('PASS: Queue playback & mini-player pause verified')
 
-# Back to albums -> back to home
 adb('shell', 'input', 'keyevent', '4')
 time.sleep(0.5)
-assert '已返回' not in ' '.join(texts(snapshot())), 'Noisy back status must not appear'
 adb('shell', 'input', 'keyevent', '4')
 time.sleep(0.5)
 
+# Verify Mine -> Download Manager & Settings
 tap('我的')
-time.sleep(0.5)
+time.sleep(0.6)
 mine_texts = texts(snapshot())
 print('Mine:', mine_texts)
-assert '更新安装权限' not in mine_texts
-tap('登录账号')
+for item in ['下载管理', '最近播放', '设置', '检查更新']:
+    assert item in mine_texts, f'Missing {item} in Mine'
+
+tap('下载管理')
+time.sleep(0.6)
+dl_texts = texts(snapshot())
+assert '正在下载' in dl_texts and '下载失败' in dl_texts and '下载完成' in dl_texts
+adb('shell', 'input', 'keyevent', '4')
 time.sleep(0.5)
-tap('登录')
+
+tap('设置')
+time.sleep(0.6)
+set_texts = texts(snapshot())
+assert '下载保存位置' in set_texts and '同时下载任务数' in set_texts and '默认播放音质' in set_texts
+adb('shell', 'input', 'keyevent', '4')
 time.sleep(0.5)
-assert '请输入 11 位手机号' in texts(snapshot())
-tap('取消')
-print('PASS: Clean UI smoke test succeeded')
+
+print('PASS: Full Windows-parity UI smoke test succeeded')

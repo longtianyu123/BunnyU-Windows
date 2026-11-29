@@ -122,4 +122,46 @@ public class ProtocolTest {
     assertEquals("https://example.com/audio.mp3", c.url());
     assertTrue(c.downloadable());
   }
+
+  @Test
+  public void playbackAndDownloadQualityPrioritiesMatchWindows() throws Exception {
+    var c =
+        Protocol.chapter(
+            new JSONObject()
+                .put("id", 7)
+                .put(
+                    "soundInfo",
+                    new JSONObject()
+                        .put("name", "第一期")
+                        .put("url_m3u8_normal", "https://cdn.example.com/norm.m3u8")
+                        .put("url_mp3_normal", "https://cdn.example.com/norm.mp3")
+                        .put("url_mp3_higher", "https://cdn.example.com/high.mp3")
+                        .put("url_flac", "https://cdn.example.com/lossless.flac")));
+    assertEquals(
+        "https://cdn.example.com/norm.m3u8", c.playUrl(Protocol.PlaybackQuality.DEFAULT));
+    assertEquals(
+        "https://cdn.example.com/high.mp3", c.playUrl(Protocol.PlaybackQuality.HIGH));
+    assertEquals(
+        "https://cdn.example.com/lossless.flac", c.playUrl(Protocol.PlaybackQuality.HIGHEST));
+
+    assertEquals(
+        "https://cdn.example.com/lossless.flac", c.downloadUrl(Protocol.DownloadQuality.HIGHEST));
+    assertEquals(
+        "https://cdn.example.com/high.mp3", c.downloadUrl(Protocol.DownloadQuality.HIGH));
+    assertEquals(
+        "https://cdn.example.com/norm.mp3", c.downloadUrl(Protocol.DownloadQuality.NORMAL));
+  }
+
+  @Test
+  public void safeNameAndMagicAudioDetectionMatchWindows() {
+    assertEquals("_CON", Protocol.safeName("CON"));
+    assertEquals("第一集_测试", Protocol.safeName("第一集:测试..."));
+    assertEquals(
+        ".mp3", Protocol.audioExtension(new byte[] {'I', 'D', '3', 4, 0}, 5));
+    assertEquals(
+        ".flac", Protocol.audioExtension(new byte[] {'f', 'L', 'a', 'C', 0}, 5));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> Protocol.audioExtension("<html>error</html>".getBytes(), 18));
+  }
 }

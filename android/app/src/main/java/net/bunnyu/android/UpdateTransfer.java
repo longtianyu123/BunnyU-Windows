@@ -51,7 +51,7 @@ public final class UpdateTransfer {
     } finally {
       probe.disconnect();
     }
-    int threads = ranges ? (int) Math.min(8, Math.max(1, size / (256 * 1024))) : 1;
+    int threads = ranges ? (int) Math.min(16, Math.max(1, size / (256 * 1024))) : 1;
     if (threads > 1) {
       try {
         parallel(url, target, size, threads, progress);

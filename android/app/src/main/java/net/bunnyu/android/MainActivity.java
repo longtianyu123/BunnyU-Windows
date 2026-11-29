@@ -3,12 +3,12 @@ package net.bunnyu.android;
 import android.app.*;
 import android.content.*;
 import android.content.res.ColorStateList;
-import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.net.Uri;
 import android.os.*;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -21,13 +21,17 @@ import androidx.media3.common.*;
 import androidx.media3.session.*;
 import androidx.media3.session.MediaController;
 import com.google.common.util.concurrent.ListenableFuture;
+import java.io.File;
+import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
 import org.json.*;
 
 public final class MainActivity extends androidx.activity.ComponentActivity {
+  private static final int PICK_DOWNLOAD_TREE = 403;
+  private static final long SIX_HOURS_MS = 6L * 60 * 60 * 1000;
+
   private static final int BG = 0xFFFAF9F6;
-  private static final int SURFACE = 0xFFFFFFFF;
   private static final int SUBTLE_BG = 0xFFF1F0EB;
   private static final int DIVIDER = 0xFFE6E4DF;
   private static final int INK = 0xFF1A1D1B;
@@ -42,16 +46,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private final Handler handler = new Handler(Looper.getMainLooper());
   private final ArrayDeque<Screen> back = new ArrayDeque<>();
   private final Map<String, Screen> rootCache = new HashMap<>();
+  private final Map<Long, AlbumCache> albumFolders = new HashMap<>();
 
   private Api api;
   private SessionStore credentials;
+  private AppSettings settings;
+  private DownloadEngine downloads;
   private MediaController player;
   private ListenableFuture<MediaController> controllerFuture;
 
-  private LinearLayout root, headerBar, searchHeader, miniPlayer, navBar;
+  private LinearLayout root, headerBar, searchHeader, qualityStrip, dlFilterBar, batchBar;
+  private LinearLayout miniPlayer, navBar;
   private FrameLayout content;
   private View headerDivider, navDivider;
-  private TextView backBtn, heading, emptyView, miniTitle, miniPlayBtn;
+  private TextView backBtn, heading, headerRefreshBtn, headerActionBtn;
+  private TextView qualityValueBtn, batchSubmitBtn, emptyView, miniTitle, miniPlayBtn;
   private EditText searchInput;
   private ListView list;
   private BaseAdapter adapter;
@@ -62,11 +71,37 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private Future<?> pending;
   private UpdateUi updates;
 
-  // Sheet references when Now Playing sheet is open
+  // Batch selection state
+  private long batchAlbumId;
+  private String batchAlbumName = "";
+  private List<Protocol.Chapter> batchChapters = new ArrayList<>();
+  private final Set<Long> batchCheckedIds = new HashSet<>();
+  private boolean pendingBatchAfterFolderPick = false;
+
+  // Download Manager filter state ("active", "failed", "completed")
+  private String dlFilter = "active";
+  private final Map<String, String> dlFocusByFilter = new HashMap<>();
+  private int lastDlCount = -1;
+
+  // Now Playing sheet state
   private Dialog nowPlayingDialog;
   private SeekBar sheetSeek;
-  private TextView sheetPos, sheetDur, sheetPlayBtn, sheetSpeedBtn, sheetTimerBtn;
+  private TextView sheetTitle, sheetAlbum, sheetPos, sheetDur;
+  private TextView sheetPrevBtn, sheetNextBtn, sheetPlayBtn, sheetSpeedBtn, sheetVolBtn, sheetTimerBtn;
   private boolean draggingSeek = false;
+
+  private static final class AlbumCache {
+    final long id;
+    final String title;
+    List<Protocol.Chapter> chapters = new ArrayList<>();
+    String focus = "";
+    int top = 0, offset = 0;
+
+    AlbumCache(long id, String title) {
+      this.id = id;
+      this.title = title;
+    }
+  }
 
   private static final class Screen {
     String title, route, arg, focus = "", error = null;
@@ -86,15 +121,17 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
     JSONObject json() throws JSONException {
       JSONArray a = new JSONArray();
-      for (var e : rows)
-        a.put(
-            new JSONObject()
-                .put("key", e.key())
-                .put("title", e.title())
-                .put("subtitle", e.subtitle())
-                .put("meta", e.meta())
-                .put("kind", e.kind())
-                .put("raw", e.raw()));
+      if (!route.equals("downloads") && !route.equals("downloadSelect")) {
+        for (var e : rows)
+          a.put(
+              new JSONObject()
+                  .put("key", e.key())
+                  .put("title", e.title())
+                  .put("subtitle", e.subtitle())
+                  .put("meta", e.meta())
+                  .put("kind", e.kind())
+                  .put("raw", e.raw()));
+      }
       return new JSONObject()
           .put("title", title)
           .put("route", route)
@@ -132,6 +169,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     }
   }
 
+  private final Runnable downloadListener =
+      () -> {
+        if (destroyed) return;
+        if (screen != null && screen.route.equals("downloads")) {
+          syncDownloadScreenRows(false);
+        } else if (screen != null && screen.route.equals("mine")) {
+          refreshMine();
+        }
+      };
+
   @Override
   public void onCreate(Bundle saved) {
     super.onCreate(saved);
@@ -149,12 +196,17 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                 goBack();
               }
             });
+
     credentials = new SessionStore(this);
-    var preferences = getSharedPreferences("settings", 0);
-    String device = preferences.getString("device", "");
+    settings = new AppSettings(this);
+    downloads = DownloadEngine.get(this);
+    downloads.addListener(downloadListener);
+
+    var prefs = getSharedPreferences("settings", 0);
+    String device = prefs.getString("device", "");
     if (device.isEmpty()) {
       device = UUID.randomUUID().toString();
-      preferences.edit().putString("device", device).apply();
+      prefs.edit().putString("device", device).apply();
     }
     api = new Api(device, credentials.load());
     updates = new UpdateUi(this);
@@ -162,19 +214,33 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
     if (saved != null) {
       try {
-        screen = Screen.read(new JSONObject(saved.getString("screen")));
-        if (screen.isRoot()) rootCache.put(screen.route, screen);
-        JSONArray history = new JSONArray(saved.getString("back", "[]"));
-        for (int i = 0; i < history.length(); i++)
-          back.addLast(Screen.read(history.getJSONObject(i)));
+        dlFilter = saved.getString("dlFilter", "active");
+        Screen restored = Screen.read(new JSONObject(saved.getString("screen")));
+        if (!restored.route.equals("downloadSelect")) {
+          screen = restored;
+          if (screen.isRoot()) rootCache.put(screen.route, screen);
+          JSONArray history = new JSONArray(saved.getString("back", "[]"));
+          for (int i = 0; i < history.length(); i++) {
+            Screen b = Screen.read(history.getJSONObject(i));
+            if (!b.route.equals("downloadSelect")) back.addLast(b);
+          }
+        }
       } catch (Exception ignored) {
       }
     }
     if (screen == null) {
       screen = rootScreen("recommend");
     }
+    if (screen.route.equals("downloads")) {
+      syncDownloadScreenRows(true);
+    } else if (screen.route.equals("settings")) {
+      screen = buildSettingsScreen();
+    }
     render(false);
-    if ((screen.route.equals("recommend") || screen.route.equals("categories")) && !screen.loaded) {
+    if ((screen.route.equals("recommend")
+            || screen.route.equals("categories")
+            || screen.route.equals("chapters"))
+        && !screen.loaded) {
       load(false);
     }
 
@@ -187,6 +253,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           if (destroyed) return;
           try {
             player = controllerFuture.get();
+            player.setVolume(settings.load().volume() / 100f);
             player.addListener(
                 new Player.Listener() {
                   @Override
@@ -207,8 +274,27 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         handler::post);
 
     handler.post(tick);
+    handler.postDelayed(periodicUpdateCheck, SIX_HOURS_MS);
     if (api.session != null) syncAccountProfile(null, false);
     updates.firstRun();
+    if (settings.load().autoCheckUpdates()) {
+      triggerQuietUpdateCheck();
+    }
+  }
+
+  private final Runnable periodicUpdateCheck =
+      new Runnable() {
+        @Override
+        public void run() {
+          if (destroyed) return;
+          if (settings.load().autoCheckUpdates()) {
+            triggerQuietUpdateCheck();
+          }
+          handler.postDelayed(this, SIX_HOURS_MS);
+        }
+      };
+
+  private void triggerQuietUpdateCheck() {
     UpdateService.checkQuietly(
         this,
         () ->
@@ -245,12 +331,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     }
     setContentView(root);
 
-    // Top Header (standard title / back)
+    // Standard Top Header
     headerBar = new LinearLayout(this);
     headerBar.setOrientation(LinearLayout.HORIZONTAL);
     headerBar.setGravity(Gravity.CENTER_VERTICAL);
     headerBar.setMinimumHeight(dp(52));
-    headerBar.setPadding(dp(16), dp(4), dp(16), dp(4));
+    headerBar.setPadding(dp(16), dp(4), dp(12), dp(4));
 
     backBtn = new TextView(this);
     backBtn.setText("‹ 返回");
@@ -260,22 +346,29 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     backBtn.setTextColor(ACCENT);
     backBtn.setGravity(Gravity.CENTER_VERTICAL);
     backBtn.setMinHeight(dp(48));
-    backBtn.setPadding(0, 0, dp(14), 0);
+    backBtn.setPadding(0, 0, dp(12), 0);
     backBtn.setBackground(ripple(Color.TRANSPARENT, 8));
     backBtn.setOnClickListener(v -> goBack());
     headerBar.addView(backBtn);
 
     heading = new TextView(this);
-    heading.setTextSize(19);
+    heading.setTextSize(18.5f);
     heading.setTypeface(MEDIUM);
     heading.setTextColor(INK);
     heading.setSingleLine(true);
     heading.setEllipsize(TextUtils.TruncateAt.END);
     if (Build.VERSION.SDK_INT >= 28) heading.setAccessibilityHeading(true);
     headerBar.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+
+    headerRefreshBtn = headerButton("刷新", MUTED, () -> refreshCurrentScreen());
+    headerBar.addView(headerRefreshBtn);
+
+    headerActionBtn = headerButton("下载", ACCENT, () -> onHeaderPrimaryAction());
+    headerBar.addView(headerActionBtn);
+
     root.addView(headerBar);
 
-    // Inline Search Header (only shown on Search tab)
+    // Search Header (Search tab)
     searchHeader = new LinearLayout(this);
     searchHeader.setOrientation(LinearLayout.HORIZONTAL);
     searchHeader.setGravity(Gravity.CENTER_VERTICAL);
@@ -300,9 +393,20 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     Runnable runSearch =
         () -> {
           String q = searchInput.getText().toString().trim();
-          if (q.isEmpty()) return;
           hideKeyboard(searchInput);
           Screen s = rootScreen("search");
+          cancel();
+          if (q.isEmpty()) {
+            s.arg = "";
+            s.page = 0;
+            s.more = false;
+            s.rows.clear();
+            s.loaded = false;
+            s.error = null;
+            screen = s;
+            render(false);
+            return;
+          }
           s.arg = q;
           s.page = 0;
           s.more = false;
@@ -311,8 +415,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           screen = s;
           load(false);
         };
-    TextView searchBtn = pillButton("搜索", ACCENT, Color.WHITE, 14, 16, 40, runSearch);
-    searchHeader.addView(searchBtn);
+    searchHeader.addView(pillButton("搜索", ACCENT, Color.WHITE, 14, 16, 40, runSearch));
     searchInput.setOnEditorActionListener(
         (v, id, event) -> {
           if (id == EditorInfo.IME_ACTION_SEARCH) {
@@ -326,7 +429,66 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     headerDivider = hairline();
     root.addView(headerDivider);
 
-    // Content container (ListView + quiet empty/retry state)
+    // Batch Download Quality Strip (only shown on downloadSelect)
+    qualityStrip = new LinearLayout(this);
+    qualityStrip.setOrientation(LinearLayout.HORIZONTAL);
+    qualityStrip.setGravity(Gravity.CENTER_VERTICAL);
+    qualityStrip.setBackgroundColor(0xFFF4F3EE);
+    qualityStrip.setPadding(dp(16), dp(6), dp(16), dp(6));
+    qualityStrip.setMinimumHeight(dp(46));
+    qualityStrip.setVisibility(View.GONE);
+
+    TextView qLabel = new TextView(this);
+    qLabel.setText("下载音质");
+    qLabel.setTextSize(14);
+    qLabel.setTextColor(MUTED);
+    qualityStrip.addView(qLabel, new LinearLayout.LayoutParams(0, -2, 1));
+
+    qualityValueBtn = new TextView(this);
+    qualityValueBtn.setTextSize(14);
+    qualityValueBtn.setTypeface(MEDIUM);
+    qualityValueBtn.setTextColor(ACCENT);
+    qualityValueBtn.setMinHeight(dp(38));
+    qualityValueBtn.setGravity(Gravity.CENTER_VERTICAL);
+    qualityValueBtn.setPadding(dp(10), 0, dp(4), 0);
+    qualityValueBtn.setBackground(ripple(Color.TRANSPARENT, 8));
+    qualityValueBtn.setOnClickListener(v -> pickBatchDownloadQuality());
+    qualityStrip.addView(qualityValueBtn);
+    root.addView(qualityStrip);
+
+    // Download Manager 3-Category Segmented Bar (only shown on downloads)
+    dlFilterBar = new LinearLayout(this);
+    dlFilterBar.setOrientation(LinearLayout.HORIZONTAL);
+    dlFilterBar.setGravity(Gravity.CENTER);
+    dlFilterBar.setPadding(dp(12), dp(6), dp(12), dp(6));
+    dlFilterBar.setMinimumHeight(dp(48));
+    dlFilterBar.setVisibility(View.GONE);
+    String[][] dlTabs = {
+      {"active", "正在下载"}, {"failed", "下载失败"}, {"completed", "下载完成"}
+    };
+    for (String[] dt : dlTabs) {
+      String key = dt[0], label = dt[1];
+      TextView tab = new TextView(this);
+      tab.setText(label);
+      tab.setTag(key);
+      tab.setTextSize(14);
+      tab.setGravity(Gravity.CENTER);
+      tab.setMinHeight(dp(36));
+      tab.setOnClickListener(
+          v -> {
+            if (!dlFilter.equals(key)) {
+              dlFilter = key;
+              syncDownloadScreenRows(true);
+              renderDownloadFilterTabs();
+            }
+          });
+      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -2, 1);
+      lp.setMargins(dp(4), 0, dp(4), 0);
+      dlFilterBar.addView(tab, lp);
+    }
+    root.addView(dlFilterBar);
+
+    // Main Content Area
     content = new FrameLayout(this);
     root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
 
@@ -335,8 +497,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     emptyView.setTextColor(MUTED);
     emptyView.setGravity(Gravity.CENTER);
     emptyView.setPadding(dp(24), dp(24), dp(24), dp(24));
-    FrameLayout.LayoutParams emptyLp = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
-    content.addView(emptyView, emptyLp);
+    content.addView(emptyView, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
 
     list = new ListView(this);
     list.setDivider(new ColorDrawable(DIVIDER));
@@ -348,15 +509,23 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     list.setEmptyView(emptyView);
     list.setOnItemClickListener(
         (p, v, position, id) -> {
-          if (position < 0 || position >= screen.rows.size()) return;
+          if (screen == null || position < 0 || position >= screen.rows.size()) return;
           Protocol.Entry e = screen.rows.get(position);
+          if (e.kind().equals("header")) return;
           screen.focus = e.key();
+          if (screen.route.equals("chapters")) {
+            AlbumCache cache = albumFolders.get(parseLong(screen.arg));
+            if (cache != null) cache.focus = e.key();
+          } else if (screen.route.equals("downloads")) {
+            dlFocusByFilter.put(dlFilter, e.key());
+          }
           activate(e);
         });
     list.setOnItemLongClickListener(
         (p, v, position, id) -> {
-          if (position < 0 || position >= screen.rows.size()) return false;
+          if (screen == null || position < 0 || position >= screen.rows.size()) return false;
           Protocol.Entry e = screen.rows.get(position);
+          if (e.kind().equals("header")) return false;
           screen.focus = e.key();
           return longActivate(e);
         });
@@ -380,7 +549,19 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         });
     content.addView(list, new FrameLayout.LayoutParams(-1, -1));
 
-    // Sleek Mini Player (hidden when idle)
+    // Batch Download Submit Bar (only shown on downloadSelect)
+    batchBar = new LinearLayout(this);
+    batchBar.setOrientation(LinearLayout.VERTICAL);
+    batchBar.setVisibility(View.GONE);
+    batchBar.addView(hairline());
+    LinearLayout batchInner = new LinearLayout(this);
+    batchInner.setPadding(dp(16), dp(10), dp(16), dp(10));
+    batchSubmitBtn = pillButton("开始下载", ACCENT, Color.WHITE, 15, 20, 46, this::submitBatchDownload);
+    batchInner.addView(batchSubmitBtn, new LinearLayout.LayoutParams(-1, -2));
+    batchBar.addView(batchInner);
+    root.addView(batchBar);
+
+    // Sleek Mini Player (hidden when idle or during batch selection)
     miniPlayer = new LinearLayout(this);
     miniPlayer.setOrientation(LinearLayout.HORIZONTAL);
     miniPlayer.setGravity(Gravity.CENTER_VERTICAL);
@@ -450,6 +631,47 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     root.addView(navBar);
   }
 
+  private TextView headerButton(String text, int color, Runnable action) {
+    TextView b = new TextView(this);
+    b.setText(text);
+    b.setTextColor(color);
+    b.setTextSize(14.5f);
+    b.setTypeface(MEDIUM);
+    b.setGravity(Gravity.CENTER);
+    b.setMinHeight(dp(44));
+    b.setPadding(dp(10), 0, dp(10), 0);
+    b.setBackground(ripple(Color.TRANSPARENT, 8));
+    b.setOnClickListener(v -> action.run());
+    return b;
+  }
+
+  private void refreshCurrentScreen() {
+    if (busy || screen == null) return;
+    screen.autoPageFailed = false;
+    if (screen.route.equals("chapters")) {
+      load(false);
+    } else if (Set.of("recommend", "categories", "category", "search").contains(screen.route)) {
+      if (screen.route.equals("search") && screen.arg.isEmpty()) return;
+      load(false);
+    }
+  }
+
+  private void onHeaderPrimaryAction() {
+    if (screen == null) return;
+    if (screen.route.equals("chapters")) {
+      long albumId = parseLong(screen.arg);
+      AlbumCache cache = albumFolders.get(albumId);
+      if (cache == null || cache.chapters.isEmpty()) {
+        toast("章节尚未加载完成");
+        return;
+      }
+      openBatchDownloadScreen(albumId, screen.title, cache.chapters, null);
+    } else if (screen.route.equals("downloadSelect")) {
+      boolean allSelected = areAllDownloadableChecked();
+      toggleSelectAll(!allSelected);
+    }
+  }
+
   private Screen rootScreen(String route) {
     if (route.equals("mine")) {
       Screen m = buildMine();
@@ -482,8 +704,17 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
               "action",
               new JSONObject()));
     }
+    int activeDl = downloads == null ? 0 : downloads.activeCount();
+    s.rows.add(
+        new Protocol.Entry(
+            "downloads",
+            "下载管理",
+            "",
+            activeDl > 0 ? activeDl + " 项下载中" : "",
+            "action",
+            new JSONObject()));
     s.rows.add(new Protocol.Entry("history", "最近播放", "", "", "action", new JSONObject()));
-    s.rows.add(new Protocol.Entry("downloads", "我的下载", "", "", "action", new JSONObject()));
+    s.rows.add(new Protocol.Entry("settings", "设置", "", "", "action", new JSONObject()));
     String ver = UpdateService.installedName(this);
     String updateMeta =
         updates != null && updates.hasReadyUpdate() ? "点击安装新版" : (ver.isEmpty() ? "" : "v" + ver);
@@ -493,11 +724,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
   private void refreshMine() {
     Screen updated = buildMine();
-    rootCache.put("mine", updated);
     if (screen != null && screen.route.equals("mine")) {
+      updated.focus = screen.focus;
+      updated.top = screen.top;
+      updated.offset = screen.offset;
       screen = updated;
       adapter.notifyDataSetChanged();
     }
+    rootCache.put("mine", updated);
   }
 
   private void switchTab(String route) {
@@ -532,6 +766,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       }
       return;
     }
+    capture();
     cancel();
     screen = back.pop();
     if (screen.route.equals("mine")) {
@@ -541,6 +776,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       fresh.offset = screen.offset;
       screen = fresh;
       rootCache.put("mine", screen);
+    } else if (screen.route.equals("settings")) {
+      Screen fresh = buildSettingsScreen();
+      fresh.focus = screen.focus;
+      fresh.top = screen.top;
+      fresh.offset = screen.offset;
+      screen = fresh;
+    } else if (screen.route.equals("downloads")) {
+      syncDownloadScreenRows(true);
     }
     render(true);
   }
@@ -549,6 +792,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     boolean isSearchRoot = screen.route.equals("search") && back.isEmpty();
     headerBar.setVisibility(isSearchRoot ? View.GONE : View.VISIBLE);
     searchHeader.setVisibility(isSearchRoot ? View.VISIBLE : View.GONE);
+
     if (isSearchRoot) {
       if (!searchInput.getText().toString().equals(screen.arg)) {
         searchInput.setText(screen.arg);
@@ -557,7 +801,35 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     } else {
       hideKeyboard(searchInput);
       heading.setText(screen.title);
+      heading.setTextSize(back.isEmpty() && screen.isRoot() ? 19.5f : 17.5f);
       backBtn.setVisibility(back.isEmpty() && screen.isRoot() ? View.GONE : View.VISIBLE);
+
+      boolean canRefresh =
+          Set.of("recommend", "categories", "category", "chapters").contains(screen.route);
+      headerRefreshBtn.setVisibility(canRefresh ? View.VISIBLE : View.GONE);
+
+      if (screen.route.equals("chapters")) {
+        headerActionBtn.setText("下载");
+        headerActionBtn.setVisibility(View.VISIBLE);
+      } else if (screen.route.equals("downloadSelect")) {
+        headerActionBtn.setText(areAllDownloadableChecked() ? "取消全选" : "全选");
+        headerActionBtn.setVisibility(View.VISIBLE);
+      } else {
+        headerActionBtn.setVisibility(View.GONE);
+      }
+    }
+
+    boolean isBatch = screen.route.equals("downloadSelect");
+    qualityStrip.setVisibility(isBatch ? View.VISIBLE : View.GONE);
+    batchBar.setVisibility(isBatch ? View.VISIBLE : View.GONE);
+    if (isBatch) {
+      updateBatchHeaderAndFooter();
+    }
+
+    boolean isDlMgr = screen.route.equals("downloads");
+    dlFilterBar.setVisibility(isDlMgr ? View.VISIBLE : View.GONE);
+    if (isDlMgr) {
+      renderDownloadFilterTabs();
     }
 
     boolean showTabs = back.isEmpty() && screen.isRoot();
@@ -574,11 +846,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       }
     }
 
+    updateMiniPlayerVisibility();
     updateEmptyState();
     adapter.notifyDataSetChanged();
     list.setSelectionFromTop(screen.top, screen.offset);
 
-    if (restore) {
+    if (restore && !screen.focus.isEmpty()) {
       Screen expected = screen;
       list.post(
           () -> {
@@ -603,11 +876,22 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     }
   }
 
+  private void renderDownloadFilterTabs() {
+    for (int i = 0; i < dlFilterBar.getChildCount(); i++) {
+      TextView t = (TextView) dlFilterBar.getChildAt(i);
+      boolean active = dlFilter.equals(t.getTag());
+      t.setSelected(active);
+      t.setTextColor(active ? ACCENT : MUTED);
+      t.setTypeface(active ? MEDIUM : Typeface.DEFAULT);
+      t.setBackground(active ? rounded(ACCENT_SOFT, 16, 0, 0) : ripple(Color.TRANSPARENT, 16));
+    }
+  }
+
   private void updateEmptyState() {
     emptyView.setOnClickListener(null);
     emptyView.setClickable(false);
     if (busy && screen.rows.isEmpty()) {
-      emptyView.setText("加载中…");
+      emptyView.setText(screen.route.equals("chapters") ? "正在加载全部章节…" : "加载中…");
       emptyView.setTextColor(MUTED);
     } else if (screen.error != null && screen.rows.isEmpty()) {
       emptyView.setText("加载失败，点击重试");
@@ -616,7 +900,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     } else if (screen.route.equals("search") && screen.arg.isEmpty()) {
       emptyView.setText("");
     } else if (screen.route.equals("downloads")) {
-      emptyView.setText("暂无下载");
+      emptyView.setText(
+          switch (dlFilter) {
+            case "active" -> "暂无正在下载的任务";
+            case "failed" -> "暂无失败或取消的任务";
+            default -> "暂无已完成的下载";
+          });
       emptyView.setTextColor(MUTED);
     } else if (screen.route.equals("history")) {
       emptyView.setText("暂无播放记录");
@@ -638,6 +927,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   }
 
   private static final class RowHolder {
+    LinearLayout root;
     TextView title, subtitle, meta;
   }
 
@@ -664,6 +954,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       }
 
       @Override
+      public boolean isEnabled(int position) {
+        return !"header".equals(getItem(position).kind());
+      }
+
+      @Override
       public View getView(int position, View convertView, ViewGroup parent) {
         RowHolder h;
         LinearLayout row;
@@ -671,15 +966,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           row = new LinearLayout(MainActivity.this);
           row.setOrientation(LinearLayout.HORIZONTAL);
           row.setGravity(Gravity.CENTER_VERTICAL);
-          row.setPadding(dp(16), dp(13), dp(16), dp(13));
-          row.setMinimumHeight(dp(54));
 
           LinearLayout textCol = new LinearLayout(MainActivity.this);
           textCol.setOrientation(LinearLayout.VERTICAL);
 
           h = new RowHolder();
+          h.root = row;
           h.title = new TextView(MainActivity.this);
-          h.title.setTextSize(16);
           h.title.setMaxLines(2);
           h.title.setEllipsize(TextUtils.TruncateAt.END);
           textCol.addView(h.title);
@@ -696,7 +989,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           row.addView(textCol, new LinearLayout.LayoutParams(0, -2, 1));
 
           h.meta = new TextView(MainActivity.this);
-          h.meta.setTextSize(13);
+          h.meta.setTextSize(13.5f);
           h.meta.setSingleLine(true);
           LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(-2, -2);
           metaLp.leftMargin = dp(12);
@@ -709,20 +1002,42 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         }
 
         Protocol.Entry e = getItem(position);
+
+        if ("header".equals(e.kind())) {
+          row.setPadding(dp(16), dp(14), dp(16), dp(6));
+          row.setMinimumHeight(dp(36));
+          row.setBackgroundColor(BG);
+          h.title.setText(e.title());
+          h.title.setTextSize(13);
+          h.title.setTypeface(MEDIUM);
+          h.title.setTextColor(ACCENT);
+          if (Build.VERSION.SDK_INT >= 28) h.title.setAccessibilityHeading(true);
+          h.subtitle.setVisibility(View.GONE);
+          h.meta.setVisibility(View.GONE);
+          row.setAccessibilityDelegate(null);
+          return row;
+        }
+
+        if (Build.VERSION.SDK_INT >= 28) h.title.setAccessibilityHeading(false);
+        row.setPadding(dp(16), dp(13), dp(16), dp(13));
+        row.setMinimumHeight(dp(54));
+        row.setBackgroundColor(Color.TRANSPARENT);
         h.title.setText(e.title());
+        h.title.setTextSize(16);
 
         boolean isPlayingChapter =
             e.kind().equals("chapter")
                 && player != null
                 && player.getCurrentMediaItem() != null
                 && e.key().equals(player.getCurrentMediaItem().mediaId);
-        boolean isLockedChapter =
-            e.kind().equals("chapter") && "未解锁".equals(e.meta());
+        boolean isDimmed =
+            (e.kind().equals("chapter") && "未解锁".equals(e.meta()))
+                || (e.kind().equals("batchChapter") && e.raw().optBoolean("disabled", false));
 
         if (isPlayingChapter) {
           h.title.setTextColor(ACCENT);
           h.title.setTypeface(MEDIUM);
-        } else if (isLockedChapter) {
+        } else if (isDimmed) {
           h.title.setTextColor(LOCKED);
           h.title.setTypeface(Typeface.DEFAULT);
         } else {
@@ -741,7 +1056,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           h.meta.setVisibility(View.GONE);
         } else {
           h.meta.setText(e.meta());
-          h.meta.setTextColor("点击安装新版".equals(e.meta()) ? ACCENT : MUTED);
+          boolean highlightMeta =
+              "点击安装新版".equals(e.meta())
+                  || "已勾选".equals(e.meta())
+                  || "开启".equals(e.meta());
+          h.meta.setTextColor(highlightMeta ? ACCENT : MUTED);
+          h.meta.setTypeface("已勾选".equals(e.meta()) ? MEDIUM : Typeface.DEFAULT);
           h.meta.setVisibility(View.VISIBLE);
         }
 
@@ -751,14 +1071,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
               public void onInitializeAccessibilityNodeInfo(
                   View host, AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(host, info);
-                if (e.kind().equals("chapter") && Protocol.chapter(e.raw()).downloadable()) {
+                if (e.kind().equals("batchChapter") && !e.raw().optBoolean("disabled", false)) {
+                  info.setCheckable(true);
+                  info.setChecked("已勾选".equals(e.meta()));
+                } else if (e.kind().equals("chapter")
+                    && Protocol.chapter(e.raw()).downloadable()) {
                   info.addAction(
                       new AccessibilityNodeInfo.AccessibilityAction(
-                          AccessibilityNodeInfo.ACTION_LONG_CLICK, "下载本章"));
-                } else if (e.kind().equals("download")) {
-                  info.addAction(
-                      new AccessibilityNodeInfo.AccessibilityAction(
-                          AccessibilityNodeInfo.ACTION_LONG_CLICK, "移除下载"));
+                          AccessibilityNodeInfo.ACTION_LONG_CLICK, "下载章节"));
                 }
               }
 
@@ -795,37 +1115,19 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       }
       case "album" -> {
         long id = Protocol.number(e.raw(), "album_id", "albumId", "id");
-        open(new Screen(e.title(), "chapters", String.valueOf(id)));
-        load(false);
+        openAlbum(id, e.title());
       }
-      case "chapter" -> playChapter(Protocol.chapter(e.raw()), screen.title);
-      case "download" -> {
-        long id = Long.parseLong(e.key());
-        DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-        if (e.raw().optInt("state") == DownloadManager.STATUS_SUCCESSFUL) {
-          android.net.Uri uri = manager.getUriForDownloadedFile(id);
-          if (uri == null || player == null) {
-            toast("本地文件不存在");
-            return;
-          }
-          player.setMediaItem(
-              new MediaItem.Builder()
-                  .setMediaId("download:" + id)
-                  .setUri(uri)
-                  .setMediaMetadata(new MediaMetadata.Builder().setTitle(e.title()).build())
-                  .build());
-          player.prepare();
-          player.play();
-        } else {
-          confirmRemoveDownload(id, e.key(), e.title());
-        }
-      }
+      case "chapter" -> playFromAlbum(Protocol.chapter(e.raw()));
+      case "batchChapter" -> toggleBatchItem(e);
+      case "downloadRecord" -> showDownloadDetails(e.key());
+      case "setting" -> handleSettingClick(e.key());
       case "action" -> {
         switch (e.key()) {
           case "login" -> login();
           case "account" -> showAccountDialog();
-          case "downloads" -> openDownloads();
+          case "downloads" -> openDownloadManager();
           case "history" -> openHistory();
+          case "settings" -> open(buildSettingsScreen());
           case "updates" -> updates.checkOrInstall(this::refreshMine);
         }
       }
@@ -834,47 +1136,62 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
   private boolean longActivate(Protocol.Entry e) {
     if (e.kind().equals("chapter")) {
+      long albumId = parseLong(screen.arg);
+      AlbumCache cache = albumFolders.get(albumId);
       Protocol.Chapter c = Protocol.chapter(e.raw());
-      if (!c.downloadable()) return false;
-      new AlertDialog.Builder(this)
-          .setTitle(c.title())
-          .setItems(new String[] {"下载本章"}, (d, w) -> download(c, screen.title))
-          .setOnDismissListener(d -> restoreCurrent())
-          .show();
-      return true;
-    }
-    if (e.kind().equals("download")) {
-      confirmRemoveDownload(Long.parseLong(e.key()), e.key(), e.title());
+      List<Protocol.Chapter> all =
+          cache != null && !cache.chapters.isEmpty() ? cache.chapters : List.of(c);
+      openBatchDownloadScreen(albumId, screen.title, all, c.id());
       return true;
     }
     return false;
   }
 
-  private void confirmRemoveDownload(long id, String key, String title) {
-    DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-    new AlertDialog.Builder(this)
-        .setTitle("移除下载？")
-        .setMessage(title)
-        .setNegativeButton("取消", null)
-        .setPositiveButton(
-            "移除",
-            (d, w) -> {
-              manager.remove(id);
-              getSharedPreferences("downloads", 0).edit().remove(key).apply();
-              openDownloads();
-            })
-        .setOnDismissListener(d -> restoreCurrent())
-        .show();
+  private void openAlbum(long albumId, String title) {
+    Screen s = new Screen(title, "chapters", String.valueOf(albumId));
+    AlbumCache cached = albumFolders.get(albumId);
+    if (cached != null && !cached.chapters.isEmpty()) {
+      s.rows = chaptersToEntries(cached.chapters);
+      s.loaded = true;
+      s.focus = cached.focus;
+      s.top = cached.top;
+      s.offset = cached.offset;
+      open(s);
+      if (!s.focus.isEmpty()) render(true);
+    } else {
+      open(s);
+      load(false);
+    }
   }
 
-  private void restoreCurrent() {
-    if (list == null || screen == null) return;
-    for (int i = 0; i < screen.rows.size(); i++) {
-      if (screen.rows.get(i).key().equals(screen.focus)) {
-        final int n = i;
-        list.post(() -> focusRow(n));
-        break;
-      }
+  private List<Protocol.Entry> chaptersToEntries(List<Protocol.Chapter> chapters) {
+    List<Protocol.Entry> entries = new ArrayList<>(chapters.size());
+    for (Protocol.Chapter c : chapters) {
+      JSONObject raw = chapterToJson(c);
+      entries.add(new Protocol.Entry("chapter:" + c.id(), c.title(), "", c.badge(), "chapter", raw));
+    }
+    return entries;
+  }
+
+  private JSONObject chapterToJson(Protocol.Chapter c) {
+    try {
+      JSONObject sound =
+          new JSONObject()
+              .put("id", c.id())
+              .put("full_name", c.title())
+              .put("duration", c.durationSec())
+              .put("url_m3u8_normal", c.streams().normalPlay())
+              .put("url_mp3_normal", c.streams().normalDownload())
+              .put("url_mp3_higher", c.streams().high())
+              .put("url_flac", c.streams().lossless())
+              .put("url", c.streams().original());
+      JSONObject o = new JSONObject().put("id", c.id()).put("soundInfo", sound);
+      if (c.restricted()) o.put("is_vip", 1);
+      if (c.unlocked()) o.put("can_play_full", 1);
+      if (c.trialMs() > 0) o.put("freeDuration", c.trialMs() / 1000);
+      return o;
+    } catch (JSONException e) {
+      return new JSONObject();
     }
   }
 
@@ -883,6 +1200,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       screen.top = list.getFirstVisiblePosition();
       View v = list.getChildAt(0);
       screen.offset = v == null ? 0 : v.getTop();
+      if (screen.route.equals("chapters")) {
+        AlbumCache cache = albumFolders.get(parseLong(screen.arg));
+        if (cache != null) {
+          cache.top = screen.top;
+          cache.offset = screen.offset;
+          cache.focus = screen.focus;
+        }
+      }
     }
   }
 
@@ -892,10 +1217,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     if (pending != null) pending.cancel(true);
   }
 
-  private record Page(List<Protocol.Entry> rows, boolean more) {}
+  private record Page(
+      List<Protocol.Entry> rows, List<Protocol.Chapter> chapters, boolean more) {}
 
   private void load(boolean append) {
-    if (busy) return;
+    if (busy || screen == null) return;
     Screen target = screen;
     int page = append ? target.page + 1 : 1;
     busy = true;
@@ -906,11 +1232,35 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         worker.submit(
             () -> {
               try {
-                Page result = fetch(target, page);
+                Page result =
+                    target.route.equals("chapters")
+                        ? fetchAllChapters(Long.parseLong(target.arg))
+                        : fetch(target, page);
                 runOnUiThread(
                     () -> {
                       if (destroyed || ticket != generation) return;
                       busy = false;
+                      if (target.route.equals("chapters")) {
+                        long albumId = parseLong(target.arg);
+                        AlbumCache cache =
+                            albumFolders.computeIfAbsent(
+                                albumId, id -> new AlbumCache(id, target.title));
+                        cache.chapters = result.chapters;
+                        target.rows = result.rows;
+                        target.page = 1;
+                        target.more = false;
+                        target.loaded = true;
+                        if (screen == target) {
+                          updateEmptyState();
+                          adapter.notifyDataSetChanged();
+                          if (!cache.focus.isEmpty()) {
+                            target.focus = cache.focus;
+                            render(true);
+                          }
+                        }
+                        return;
+                      }
+
                       Set<String> keys = new HashSet<>();
                       List<Protocol.Entry> merged =
                           append ? new ArrayList<>(target.rows) : new ArrayList<>();
@@ -953,6 +1303,46 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             });
   }
 
+  /** Continuous all-pages chapter loader matching BunnyU.Core ChapterDownloader.AllChaptersAsync. */
+  private Page fetchAllChapters(long albumId) throws Exception {
+    List<Protocol.Chapter> all = new ArrayList<>();
+    Set<Long> ids = new HashSet<>();
+    for (int page = 1; ; page++) {
+      if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+      String url =
+          Api.CONTENT
+              + "v1/album/sound/index?albumId="
+              + albumId
+              + "&page="
+              + page
+              + "&pageSize=50&sort=0"
+              + api.user();
+      Object data = Protocol.data(api.get(url));
+      JSONArray a =
+          data instanceof JSONArray ? (JSONArray) data : ((JSONObject) data).optJSONArray("data");
+      if (a == null && data instanceof JSONObject) a = ((JSONObject) data).optJSONArray("list");
+      if (a == null && data instanceof JSONObject) a = ((JSONObject) data).optJSONArray("items");
+      if (a == null) throw new JSONException("章节列表格式无法识别");
+      int added = 0;
+      for (int i = 0; i < a.length(); i++) {
+        Protocol.Chapter c = Protocol.chapter(a.getJSONObject(i));
+        if (c.id() > 0 && ids.add(c.id())) {
+          all.add(c);
+          added++;
+        }
+      }
+      long total =
+          data instanceof JSONObject ? Protocol.number((JSONObject) data, "total") : all.size();
+      if (a.length() == 0 || (total > 0 && all.size() >= total) || a.length() < 50) {
+        break;
+      }
+      if (added == 0) {
+        break;
+      }
+    }
+    return new Page(chaptersToEntries(all), all, false);
+  }
+
   private Page fetch(Screen s, int page) throws Exception {
     String url =
         switch (s.route) {
@@ -976,14 +1366,6 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                   + "&page="
                   + page
                   + "&pageSize=20"
-                  + api.user();
-          case "chapters" ->
-              Api.CONTENT
-                  + "v1/album/sound/index?albumId="
-                  + Api.encode(s.arg)
-                  + "&page="
-                  + page
-                  + "&pageSize=50&sort=0"
                   + api.user();
           default -> throw new IllegalArgumentException("未知页面");
         };
@@ -1011,21 +1393,6 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           }
         }
       }
-    } else if (s.route.equals("chapters")) {
-      JSONArray a =
-          data instanceof JSONArray ? (JSONArray) data : ((JSONObject) data).optJSONArray("data");
-      if (a == null) a = ((JSONObject) data).optJSONArray("list");
-      if (a == null) a = ((JSONObject) data).optJSONArray("items");
-      if (a == null) throw new JSONException("章节列表格式无法识别");
-      for (int i = 0; i < a.length(); i++) {
-        JSONObject o = a.getJSONObject(i);
-        Protocol.Chapter c = Protocol.chapter(o);
-        if (c.id() > 0)
-          rows.add(
-              new Protocol.Entry("chapter:" + c.id(), c.title(), "", c.badge(), "chapter", o));
-      }
-      long total = data instanceof JSONObject ? Protocol.number((JSONObject) data, "total") : 0;
-      more = a.length() > 0 && (total > 0 ? page * 50 < total : a.length() >= 50);
     } else {
       JSONObject o = (JSONObject) data;
       JSONArray a = o.optJSONArray(s.route.equals("search") ? "albums" : "data");
@@ -1036,29 +1403,91 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       long total = Protocol.number(o, "albumTotal", "total");
       more = a.length() > 0 && (total > 0 ? page * 20 < total : a.length() >= 20);
     }
-    return new Page(rows, more);
+    return new Page(rows, List.of(), more);
   }
 
-  private void playChapter(Protocol.Chapter c, String albumTitle) {
+  /** Queue playback with PlaybackQuality priority, trial clipping, and automatic next chapter. */
+  private void playFromAlbum(Protocol.Chapter target) {
     if (player == null) {
       toast("播放服务尚未就绪");
       return;
     }
-    if (c.locked()) {
+    if (target.locked()) {
       toast("该章节需会员或购买权限");
       return;
     }
-    if (c.url().isEmpty()) {
+    AppSettings.Values pref = settings.load();
+    String targetUrl = target.playUrl(pref.playbackQuality());
+    if (targetUrl.isEmpty()) {
       toast("该章节暂无可用音源");
       return;
     }
+
+    long albumId = parseLong(screen.arg);
+    String albumTitle = screen.title;
+    AlbumCache cache = albumFolders.get(albumId);
+
+    if (target.trial() || cache == null || cache.chapters.isEmpty()) {
+      player.setMediaItem(buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()));
+      player.prepare();
+      player.play();
+    } else {
+      // Build contiguous unlocked queue around target so auto-advance & prev/next work cleanly
+      int idx = -1;
+      for (int i = 0; i < cache.chapters.size(); i++) {
+        if (cache.chapters.get(i).id() == target.id()) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx < 0) {
+        player.setMediaItem(
+            buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()));
+      } else {
+        int start = idx;
+        while (start > 0) {
+          Protocol.Chapter prev = cache.chapters.get(start - 1);
+          if (prev.locked() || prev.trial() || prev.playUrl(pref.playbackQuality()).isEmpty()) break;
+          start--;
+        }
+        List<MediaItem> queue = new ArrayList<>();
+        int startIndexInQueue = 0;
+        for (int i = start; i < cache.chapters.size(); i++) {
+          Protocol.Chapter ch = cache.chapters.get(i);
+          if (ch.locked() || ch.trial()) break;
+          String u = ch.playUrl(pref.playbackQuality());
+          if (u.isEmpty()) break;
+          if (i == idx) startIndexInQueue = queue.size();
+          queue.add(buildMediaItem(ch, u, albumId, albumTitle, pref.downloadQuality()));
+        }
+        player.setMediaItems(queue, startIndexInQueue, 0);
+      }
+      player.prepare();
+      player.play();
+    }
+
+    rememberHistory(albumId, albumTitle);
+    adapter.notifyDataSetChanged();
+  }
+
+  private MediaItem buildMediaItem(
+      Protocol.Chapter c,
+      String playUrl,
+      long albumId,
+      String albumTitle,
+      Protocol.DownloadQuality dlQ) {
     Bundle extras = new Bundle();
+    extras.putLong("albumId", albumId);
     extras.putLong("chapterId", c.id());
-    if (c.downloadable()) extras.putString("downloadUrl", c.download());
+    extras.putBoolean("trial", c.trial());
+    String dlUrl = c.downloadable(dlQ) ? c.downloadUrl(dlQ) : c.download();
+    if (c.downloadable() && !dlUrl.isEmpty()) {
+      extras.putString("downloadUrl", dlUrl);
+    }
     MediaItem.Builder item =
         new MediaItem.Builder()
             .setMediaId("chapter:" + c.id())
-            .setUri(c.url())
+            .setUri(playUrl)
             .setMediaMetadata(
                 new MediaMetadata.Builder()
                     .setTitle(c.title())
@@ -1072,22 +1501,19 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
               .setEndPositionMs(c.trialMs())
               .build());
     }
-    player.setMediaItem(item.build());
-    player.prepare();
-    player.play();
-    rememberHistory();
-    adapter.notifyDataSetChanged();
+    return item.build();
   }
 
-  private void rememberHistory() {
-    if (screen == null || !screen.route.equals("chapters") || screen.arg.isEmpty()) return;
+  private void rememberHistory(long albumId, String albumTitle) {
+    if (albumId <= 0) return;
     try {
+      String idStr = String.valueOf(albumId);
       JSONArray old = new JSONArray(getSharedPreferences("library", 0).getString("history", "[]"));
       JSONArray a = new JSONArray();
-      a.put(new JSONObject().put("id", screen.arg).put("name", screen.title));
+      a.put(new JSONObject().put("id", idStr).put("name", albumTitle));
       for (int i = 0; i < old.length() && a.length() < 30; i++) {
         JSONObject o = old.getJSONObject(i);
-        if (!o.optString("id").equals(screen.arg)) a.put(o);
+        if (!o.optString("id").equals(idStr)) a.put(o);
       }
       getSharedPreferences("library", 0).edit().putString("history", a.toString()).apply();
     } catch (Exception ignored) {
@@ -1105,70 +1531,682 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     open(s);
   }
 
-  private void download(Protocol.Chapter c, String albumTitle) {
-    if (!c.downloadable()) return;
-    downloadByUrl(c.id(), c.title(), albumTitle, c.download());
-  }
+  // ==================== Batch / Single Chapter Download Selection ====================
 
-  private void downloadByUrl(long chapterId, String title, String albumTitle, String downloadUrl) {
-    if (downloadUrl == null || downloadUrl.isEmpty()) return;
-    try {
-      String path = android.net.Uri.parse(downloadUrl).getPath();
-      String extension =
-          path != null && path.toLowerCase(Locale.ROOT).endsWith(".flac") ? ".flac" : ".mp3";
-      DownloadManager.Request request =
-          new DownloadManager.Request(android.net.Uri.parse(downloadUrl))
-              .setTitle(title)
-              .setDescription(albumTitle == null || albumTitle.isEmpty() ? "兔U" : albumTitle)
-              .setNotificationVisibility(
-                  DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-              .setDestinationInExternalFilesDir(
-                  this, Environment.DIRECTORY_MUSIC, chapterId + extension);
-      long id = ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(request);
-      getSharedPreferences("downloads", 0).edit().putString(String.valueOf(id), title).apply();
-      toast("已开始下载");
-    } catch (Exception e) {
-      toast("下载创建失败");
-    }
-  }
+  private void openBatchDownloadScreen(
+      long albumId, String albumName, List<Protocol.Chapter> chapters, Long singleChapterId) {
+    batchAlbumId = albumId;
+    batchAlbumName = albumName;
+    batchChapters = new ArrayList<>(chapters);
+    batchCheckedIds.clear();
 
-  private void openDownloads() {
-    Screen s = new Screen("我的下载", "downloads", "");
-    s.loaded = true;
-    DownloadManager manager = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-    for (var item : getSharedPreferences("downloads", 0).getAll().entrySet()) {
-      try (Cursor c =
-          manager.query(new DownloadManager.Query().setFilterById(Long.parseLong(item.getKey())))) {
-        if (c != null && c.moveToFirst()) {
-          int state = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
-          long done =
-              c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
-          long total = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
-          String meta =
-              switch (state) {
-                case DownloadManager.STATUS_SUCCESSFUL -> "已完成";
-                case DownloadManager.STATUS_FAILED -> "失败";
-                case DownloadManager.STATUS_PAUSED -> "暂停";
-                default -> total > 0 ? (done * 100 / total) + "%" : "下载中";
-              };
-          s.rows.add(
-              new Protocol.Entry(
-                  item.getKey(),
-                  String.valueOf(item.getValue()),
-                  "",
-                  meta,
-                  "download",
-                  new JSONObject().put("state", state)));
+    Protocol.DownloadQuality q = settings.load().downloadQuality();
+    int focusIndex = 0;
+    for (int i = 0; i < batchChapters.size(); i++) {
+      Protocol.Chapter c = batchChapters.get(i);
+      if (singleChapterId != null) {
+        if (c.id() == singleChapterId) {
+          focusIndex = i;
+          if (c.downloadable(q)) batchCheckedIds.add(c.id());
         }
-      } catch (Exception ignored) {
+      } else if (c.downloadable(q)) {
+        batchCheckedIds.add(c.id());
       }
     }
-    if (screen != null && screen.route.equals("downloads")) {
-      screen = s;
-      render(false);
-    } else {
-      open(s);
+
+    Screen s = new Screen("选择下载章节", "downloadSelect", String.valueOf(albumId));
+    s.loaded = true;
+    s.rows = buildBatchRows();
+    if (singleChapterId != null && focusIndex > 0) {
+      s.top = Math.max(0, focusIndex - 2);
+      s.focus = "batch:" + singleChapterId;
     }
+    open(s);
+  }
+
+  private List<Protocol.Entry> buildBatchRows() {
+    Protocol.DownloadQuality q = settings.load().downloadQuality();
+    List<Protocol.Entry> rows = new ArrayList<>(batchChapters.size());
+    for (Protocol.Chapter c : batchChapters) {
+      String reason = c.unavailableReason(q);
+      boolean disabled = !reason.isEmpty();
+      if (disabled) batchCheckedIds.remove(c.id());
+      boolean checked = !disabled && batchCheckedIds.contains(c.id());
+      String meta = disabled ? reason : (checked ? "已勾选" : "未勾选");
+      JSONObject raw = new JSONObject();
+      try {
+        raw.put("chapterId", c.id()).put("disabled", disabled);
+      } catch (JSONException ignored) {
+      }
+      rows.add(new Protocol.Entry("batch:" + c.id(), c.title(), "", meta, "batchChapter", raw));
+    }
+    return rows;
+  }
+
+  private boolean areAllDownloadableChecked() {
+    Protocol.DownloadQuality q = settings.load().downloadQuality();
+    int downloadableCount = 0;
+    for (Protocol.Chapter c : batchChapters) {
+      if (c.downloadable(q)) {
+        downloadableCount++;
+        if (!batchCheckedIds.contains(c.id())) return false;
+      }
+    }
+    return downloadableCount > 0;
+  }
+
+  private void toggleSelectAll(boolean select) {
+    Protocol.DownloadQuality q = settings.load().downloadQuality();
+    batchCheckedIds.clear();
+    if (select) {
+      for (Protocol.Chapter c : batchChapters) {
+        if (c.downloadable(q)) batchCheckedIds.add(c.id());
+      }
+    }
+    if (screen != null && screen.route.equals("downloadSelect")) {
+      screen.rows = buildBatchRows();
+      updateBatchHeaderAndFooter();
+      adapter.notifyDataSetChanged();
+    }
+  }
+
+  private void toggleBatchItem(Protocol.Entry e) {
+    if (e.raw().optBoolean("disabled", false)) {
+      toast(e.meta());
+      return;
+    }
+    long id = e.raw().optLong("chapterId");
+    if (!batchCheckedIds.remove(id)) {
+      batchCheckedIds.add(id);
+    }
+    screen.rows = buildBatchRows();
+    updateBatchHeaderAndFooter();
+    adapter.notifyDataSetChanged();
+  }
+
+  private void updateBatchHeaderAndFooter() {
+    Protocol.DownloadQuality q = settings.load().downloadQuality();
+    qualityValueBtn.setText(q.label + " ▾");
+    headerActionBtn.setText(areAllDownloadableChecked() ? "取消全选" : "全选");
+    int count = batchCheckedIds.size();
+    batchSubmitBtn.setText(count > 0 ? "开始下载（已选 " + count + " 章）" : "请勾选可下载章节");
+    batchSubmitBtn.setEnabled(count > 0);
+    batchSubmitBtn.setAlpha(count > 0 ? 1f : 0.45f);
+  }
+
+  private void pickBatchDownloadQuality() {
+    Protocol.DownloadQuality[] values = Protocol.DownloadQuality.values();
+    String[] labels = new String[values.length];
+    for (int i = 0; i < values.length; i++) labels[i] = values[i].label;
+    new AlertDialog.Builder(this)
+        .setTitle("下载音质")
+        .setItems(
+            labels,
+            (d, i) -> {
+              settings.saveDownloadQuality(values[i]);
+              if (screen != null && screen.route.equals("downloadSelect")) {
+                screen.rows = buildBatchRows();
+                updateBatchHeaderAndFooter();
+                adapter.notifyDataSetChanged();
+              }
+            })
+        .show();
+  }
+
+  private DownloadEngine.StorageTarget resolveConfiguredStorage() {
+    String treeUri = settings.load().downloadTreeUri();
+    if (!treeUri.isEmpty()) {
+      DownloadEngine.SafStorageTarget saf =
+          new DownloadEngine.SafStorageTarget(this, Uri.parse(treeUri));
+      if (saf.isAvailable()) return saf;
+    }
+    return null;
+  }
+
+  private void requestDownloadFolder(boolean submitBatchOnSuccess) {
+    pendingBatchAfterFolderPick = submitBatchOnSuccess;
+    try {
+      Intent intent =
+          new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+              .addFlags(
+                  Intent.FLAG_GRANT_READ_URI_PERMISSION
+                      | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                      | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+      startActivityForResult(intent, PICK_DOWNLOAD_TREE);
+    } catch (ActivityNotFoundException e) {
+      // Fallback for trimmed ROMs without DocumentsUI
+      File fallback = getExternalFilesDir(Environment.DIRECTORY_MUSIC);
+      if (fallback == null) fallback = new File(getFilesDir(), "downloads");
+      if (submitBatchOnSuccess) {
+        enqueueSelectedBatch(new DownloadEngine.FileStorageTarget(fallback));
+      } else {
+        toast("系统未提供文件夹选择器，将保存在应用音频目录");
+      }
+    }
+  }
+
+  private void submitBatchDownload() {
+    if (batchCheckedIds.isEmpty()) {
+      toast("请先勾选可下载的章节");
+      return;
+    }
+    DownloadEngine.StorageTarget storage = resolveConfiguredStorage();
+    if (storage == null) {
+      requestDownloadFolder(true);
+      return;
+    }
+    enqueueSelectedBatch(storage);
+  }
+
+  private void enqueueSelectedBatch(DownloadEngine.StorageTarget storage) {
+    Protocol.DownloadQuality q = settings.load().downloadQuality();
+    List<DownloadEngine.ChapterTask> tasks = new ArrayList<>();
+    for (Protocol.Chapter c : batchChapters) {
+      if (batchCheckedIds.contains(c.id()) && c.downloadable(q)) {
+        tasks.add(new DownloadEngine.ChapterTask(c.id(), c.title(), c.downloadUrl(q)));
+      }
+    }
+    if (tasks.isEmpty()) {
+      toast("所选章节暂无可用下载地址");
+      return;
+    }
+    int count = downloads.enqueue(batchAlbumId, batchAlbumName, tasks, storage);
+    goBack();
+    toast("已加入 " + count + " 个下载任务");
+  }
+
+  private void enqueueSingleNowPlayingDownload(
+      long albumId, String albumName, long chapterId, String chapterName, String dlUrl) {
+    DownloadEngine.StorageTarget storage = resolveConfiguredStorage();
+    if (storage == null) {
+      batchAlbumId = albumId;
+      batchAlbumName = albumName.isEmpty() ? "兔U下载" : albumName;
+      batchChapters =
+          List.of(
+              new Protocol.Chapter(
+                  chapterId,
+                  chapterName,
+                  new Protocol.Streams("", dlUrl, dlUrl, dlUrl, dlUrl),
+                  false,
+                  true,
+                  0,
+                  0));
+      batchCheckedIds.clear();
+      batchCheckedIds.add(chapterId);
+      if (nowPlayingDialog != null && nowPlayingDialog.isShowing()) nowPlayingDialog.dismiss();
+      requestDownloadFolder(true);
+      return;
+    }
+    downloads.enqueue(
+        albumId,
+        albumName.isEmpty() ? "兔U下载" : albumName,
+        List.of(new DownloadEngine.ChapterTask(chapterId, chapterName, dlUrl)),
+        storage);
+    toast("已加入下载队列");
+  }
+
+  // ==================== Download Manager (3 Categories + Quiet Progress) ====================
+
+  private void openDownloadManager() {
+    Screen s = new Screen("下载管理", "downloads", "");
+    s.loaded = true;
+    open(s);
+    syncDownloadScreenRows(true);
+  }
+
+  private List<DownloadEngine.Record> filteredDownloads() {
+    List<DownloadEngine.Record> all = downloads.snapshot();
+    List<DownloadEngine.Record> out = new ArrayList<>();
+    for (DownloadEngine.Record r : all) {
+      boolean match =
+          switch (dlFilter) {
+            case "active" ->
+                r.state() == DownloadEngine.State.WAITING
+                    || r.state() == DownloadEngine.State.RUNNING;
+            case "completed" -> r.state() == DownloadEngine.State.COMPLETED;
+            default ->
+                r.state() == DownloadEngine.State.FAILED
+                    || r.state() == DownloadEngine.State.CANCELED
+                    || r.state() == DownloadEngine.State.INTERRUPTED;
+          };
+      if (match) out.add(r);
+    }
+    return out;
+  }
+
+  private String formatDownloadMeta(DownloadEngine.Record r) {
+    return switch (r.state()) {
+      case WAITING -> "排队中";
+      case RUNNING ->
+          r.total() > 0
+              ? Math.min(100, r.bytes() * 100 / r.total()) + "%"
+              : String.format(Locale.ROOT, "%.1f MB", r.bytes() / 1048576d);
+      case COMPLETED -> "已完成";
+      case FAILED -> "失败";
+      case CANCELED -> "已取消";
+      case INTERRUPTED -> "已中断";
+    };
+  }
+
+  private void syncDownloadScreenRows(boolean fullRebuild) {
+    if (screen == null || !screen.route.equals("downloads")) return;
+    List<DownloadEngine.Record> listRecords = filteredDownloads();
+    List<Protocol.Entry> newRows = new ArrayList<>(listRecords.size());
+    for (DownloadEngine.Record r : listRecords) {
+      newRows.add(
+          new Protocol.Entry(
+              r.id(),
+              r.chapterName(),
+              r.albumName(),
+              formatDownloadMeta(r),
+              "downloadRecord",
+              new JSONObject()));
+    }
+
+    boolean structureSame = !fullRebuild && newRows.size() == lastDlCount && newRows.size() == screen.rows.size();
+    if (structureSame) {
+      for (int i = 0; i < newRows.size(); i++) {
+        if (!newRows.get(i).key().equals(screen.rows.get(i).key())) {
+          structureSame = false;
+          break;
+        }
+      }
+    }
+
+    screen.rows = newRows;
+    lastDlCount = newRows.size();
+
+    if (structureSame && list != null) {
+      // Quiet in-place update of visible progress text without rebuilding ListView or losing focus
+      int first = list.getFirstVisiblePosition();
+      for (int i = 0; i < list.getChildCount(); i++) {
+        int pos = first + i;
+        if (pos >= 0 && pos < newRows.size()) {
+          View child = list.getChildAt(i);
+          Object tag = child.getTag();
+          if (tag instanceof RowHolder h) {
+            Protocol.Entry e = newRows.get(pos);
+            if (!h.meta.getText().toString().equals(e.meta())) {
+              h.meta.setText(e.meta());
+            }
+          }
+        }
+      }
+    } else {
+      screen.focus = dlFocusByFilter.getOrDefault(dlFilter, "");
+      updateEmptyState();
+      adapter.notifyDataSetChanged();
+    }
+  }
+
+  private void showDownloadDetails(String recordId) {
+    DownloadEngine.Record target = null;
+    for (DownloadEngine.Record r : downloads.snapshot()) {
+      if (r.id().equals(recordId)) {
+        target = r;
+        break;
+      }
+    }
+    if (target == null) return;
+    final DownloadEngine.Record record = target;
+
+    String progressLine =
+        record.total() > 0
+            ? String.format(
+                Locale.ROOT,
+                "%.1f%%（%.2f / %.2f MB）",
+                Math.min(100d, record.bytes() * 100d / record.total()),
+                record.bytes() / 1048576d,
+                record.total() / 1048576d)
+            : String.format(Locale.ROOT, "%.2f MB", record.bytes() / 1048576d);
+    String timeStr =
+        record.updatedAt() > 0
+            ? new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT)
+                .format(new Date(record.updatedAt()))
+            : "-";
+    String detailText =
+        "章节："
+            + record.chapterName()
+            + "\n专辑："
+            + record.albumName()
+            + "\n状态："
+            + record.state().label
+            + "\n进度："
+            + progressLine
+            + "\n保存位置："
+            + (record.location().isEmpty() ? "-" : record.location())
+            + "\n结果："
+            + record.message()
+            + "\n更新时间："
+            + timeStr;
+
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(22), dp(14), dp(22), dp(6));
+
+    TextView textView = new TextView(this);
+    textView.setText(detailText);
+    textView.setTextSize(14.5f);
+    textView.setTextColor(INK);
+    textView.setLineSpacing(dpF(5), 1f);
+    textView.setFocusable(true);
+    box.addView(textView);
+
+    TextView copyBtn =
+        flatAction(
+            "复制进度信息",
+            () -> {
+              ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+              if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("下载进度", detailText));
+                toast("已复制");
+              }
+            });
+    LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-2, -2);
+    cpLp.topMargin = dp(8);
+    box.addView(copyBtn, cpLp);
+
+    AlertDialog.Builder b =
+        new AlertDialog.Builder(this)
+            .setTitle("下载详情")
+            .setView(box)
+            .setNegativeButton("关闭", null)
+            .setOnDismissListener(d -> restoreCurrent());
+
+    if (record.state() == DownloadEngine.State.COMPLETED && !record.fileUri().isEmpty()) {
+      b.setPositiveButton(
+          "离线播放",
+          (d, w) -> {
+            if (player == null) return;
+            player.setMediaItem(
+                new MediaItem.Builder()
+                    .setMediaId("download:" + record.id())
+                    .setUri(Uri.parse(record.fileUri()))
+                    .setMediaMetadata(
+                        new MediaMetadata.Builder()
+                            .setTitle(record.chapterName())
+                            .setArtist(record.albumName())
+                            .build())
+                    .build());
+            player.prepare();
+            player.play();
+          });
+      b.setNeutralButton(
+          "移除记录",
+          (d, w) -> {
+            downloads.removeRecord(record.id());
+            syncDownloadScreenRows(true);
+          });
+    } else if (downloads.canCancel(record)) {
+      b.setPositiveButton(
+          "取消本批任务",
+          (d, w) -> {
+            downloads.cancelBatch(record.batchId());
+            syncDownloadScreenRows(true);
+            toast("已取消本批任务");
+          });
+    } else if (record.state() != DownloadEngine.State.WAITING
+        && record.state() != DownloadEngine.State.RUNNING) {
+      b.setNeutralButton(
+          "移除记录",
+          (d, w) -> {
+            downloads.removeRecord(record.id());
+            syncDownloadScreenRows(true);
+          });
+    }
+
+    AlertDialog dialog = b.create();
+    dialog.show();
+    if (dialog.getButton(AlertDialog.BUTTON_POSITIVE) != null) {
+      dialog
+          .getButton(AlertDialog.BUTTON_POSITIVE)
+          .setTextColor(downloads.canCancel(record) ? DANGER : ACCENT);
+    }
+    if (dialog.getButton(AlertDialog.BUTTON_NEUTRAL) != null) {
+      dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(DANGER);
+    }
+    if (dialog.getButton(AlertDialog.BUTTON_NEGATIVE) != null) {
+      dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(MUTED);
+    }
+  }
+
+  // ==================== Settings Screen (General & Playback) ====================
+
+  private Screen buildSettingsScreen() {
+    AppSettings.Values v = settings.load();
+    Screen s = new Screen("设置", "settings", "");
+    s.loaded = true;
+
+    s.rows.add(new Protocol.Entry("hdr_general", "常规", "", "", "header", new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "dlLocation",
+            "下载保存位置",
+            AppSettings.readableLocation(v.downloadTreeUri()),
+            "选择",
+            "setting",
+            new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "concurrency",
+            "同时下载任务数",
+            "",
+            v.concurrentDownloads() + " 个",
+            "setting",
+            new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "dlSound",
+            "下载完成后播放提示音",
+            "",
+            v.downloadCompleteSound() ? "开启" : "关闭",
+            "setting",
+            new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "autoUpdate",
+            "启动自动检查更新",
+            "",
+            v.autoCheckUpdates() ? "开启" : "关闭",
+            "setting",
+            new JSONObject()));
+
+    s.rows.add(new Protocol.Entry("hdr_playback", "播放", "", "", "header", new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "playQuality",
+            "默认播放音质",
+            "下次播放生效",
+            v.playbackQuality().label,
+            "setting",
+            new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "volume", "播放音量", "", v.volume() + "%", "setting", new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "volStep",
+            "音量调整百分比",
+            "",
+            v.volumeStepPercent() + "%",
+            "setting",
+            new JSONObject()));
+    return s;
+  }
+
+  private void refreshSettingsInPlace() {
+    if (screen != null && screen.route.equals("settings")) {
+      Screen updated = buildSettingsScreen();
+      updated.focus = screen.focus;
+      updated.top = screen.top;
+      updated.offset = screen.offset;
+      screen = updated;
+      adapter.notifyDataSetChanged();
+    }
+  }
+
+  private void handleSettingClick(String key) {
+    AppSettings.Values v = settings.load();
+    switch (key) {
+      case "dlLocation" -> requestDownloadFolder(false);
+      case "concurrency" -> {
+        String[] labels = {"1 个", "2 个", "3 个", "4 个", "5 个"};
+        new AlertDialog.Builder(this)
+            .setTitle("同时下载任务数")
+            .setItems(
+                labels,
+                (d, i) -> {
+                  int count = i + 1;
+                  settings.save(
+                      new AppSettings.Values(
+                          v.downloadTreeUri(),
+                          v.downloadCompleteSound(),
+                          v.volumeStepPercent(),
+                          count,
+                          v.autoCheckUpdates(),
+                          v.playbackQuality(),
+                          v.downloadQuality(),
+                          v.volume()));
+                  downloads.setConcurrency(count);
+                  refreshSettingsInPlace();
+                })
+            .setOnDismissListener(d -> restoreCurrent())
+            .show();
+      }
+      case "dlSound" -> {
+        settings.save(
+            new AppSettings.Values(
+                v.downloadTreeUri(),
+                !v.downloadCompleteSound(),
+                v.volumeStepPercent(),
+                v.concurrentDownloads(),
+                v.autoCheckUpdates(),
+                v.playbackQuality(),
+                v.downloadQuality(),
+                v.volume()));
+        refreshSettingsInPlace();
+      }
+      case "autoUpdate" -> {
+        settings.save(
+            new AppSettings.Values(
+                v.downloadTreeUri(),
+                v.downloadCompleteSound(),
+                v.volumeStepPercent(),
+                v.concurrentDownloads(),
+                !v.autoCheckUpdates(),
+                v.playbackQuality(),
+                v.downloadQuality(),
+                v.volume()));
+        refreshSettingsInPlace();
+      }
+      case "playQuality" -> {
+        Protocol.PlaybackQuality[] all = Protocol.PlaybackQuality.values();
+        String[] labels = new String[all.length];
+        for (int i = 0; i < all.length; i++) labels[i] = all[i].label;
+        new AlertDialog.Builder(this)
+            .setTitle("默认播放音质")
+            .setItems(
+                labels,
+                (d, i) -> {
+                  settings.save(
+                      new AppSettings.Values(
+                          v.downloadTreeUri(),
+                          v.downloadCompleteSound(),
+                          v.volumeStepPercent(),
+                          v.concurrentDownloads(),
+                          v.autoCheckUpdates(),
+                          all[i],
+                          v.downloadQuality(),
+                          v.volume()));
+                  refreshSettingsInPlace();
+                })
+            .setOnDismissListener(d -> restoreCurrent())
+            .show();
+      }
+      case "volume" -> showVolumeDialog();
+      case "volStep" -> {
+        int[] steps = {1, 2, 5, 10, 15, 20, 25, 50};
+        String[] labels = new String[steps.length + 1];
+        for (int i = 0; i < steps.length; i++) labels[i] = steps[i] + "%";
+        labels[steps.length] = "自定义（1%–100%）";
+        new AlertDialog.Builder(this)
+            .setTitle("音量调整百分比")
+            .setItems(
+                labels,
+                (d, i) -> {
+                  if (i < steps.length) {
+                    settings.save(
+                        new AppSettings.Values(
+                            v.downloadTreeUri(),
+                            v.downloadCompleteSound(),
+                            steps[i],
+                            v.concurrentDownloads(),
+                            v.autoCheckUpdates(),
+                            v.playbackQuality(),
+                            v.downloadQuality(),
+                            v.volume()));
+                    refreshSettingsInPlace();
+                  } else {
+                    promptCustomVolumeStep();
+                  }
+                })
+            .setOnDismissListener(d -> restoreCurrent())
+            .show();
+      }
+    }
+  }
+
+  private void promptCustomVolumeStep() {
+    AppSettings.Values v = settings.load();
+    LinearLayout box = new LinearLayout(this);
+    box.setPadding(dp(20), dp(12), dp(20), dp(4));
+    EditText input = new EditText(this);
+    input.setHint("输入 1 到 100");
+    input.setText(String.valueOf(v.volumeStepPercent()));
+    input.setInputType(InputType.TYPE_CLASS_NUMBER);
+    input.setSingleLine(true);
+    input.setBackground(rounded(SUBTLE_BG, 10, 0, 0));
+    input.setPadding(dp(14), dp(10), dp(14), dp(10));
+    box.addView(input, new LinearLayout.LayoutParams(-1, -2));
+
+    new AlertDialog.Builder(this)
+        .setTitle("音量调整百分比")
+        .setView(box)
+        .setNegativeButton("取消", null)
+        .setPositiveButton(
+            "确定",
+            (d, w) -> {
+              try {
+                int step = Integer.parseInt(input.getText().toString().trim());
+                if (step < 1 || step > 100) {
+                  toast("请输入 1 到 100 之间的数字");
+                  return;
+                }
+                AppSettings.Values cur = settings.load();
+                settings.save(
+                    new AppSettings.Values(
+                        cur.downloadTreeUri(),
+                        cur.downloadCompleteSound(),
+                        step,
+                        cur.concurrentDownloads(),
+                        cur.autoCheckUpdates(),
+                        cur.playbackQuality(),
+                        cur.downloadQuality(),
+                        cur.volume()));
+                refreshSettingsInPlace();
+              } catch (NumberFormatException ex) {
+                toast("请输入有效数字");
+              }
+            })
+        .show();
+  }
+
+  // ==================== Player & Now Playing Bottom Sheet ====================
+
+  private void updateMiniPlayerVisibility() {
+    boolean hasMedia = player != null && player.getMediaItemCount() > 0;
+    boolean hideOnBatch = screen != null && screen.route.equals("downloadSelect");
+    miniPlayer.setVisibility(hasMedia && !hideOnBatch ? View.VISIBLE : View.GONE);
   }
 
   private void seekRelative(long delta) {
@@ -1180,25 +2218,152 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     syncNowPlayingProgress();
   }
 
+  private void adjustVolumeByStep(int direction) {
+    AppSettings.Values v = settings.load();
+    int next = AppSettings.clamp(v.volume() + direction * v.volumeStepPercent(), 0, 100);
+    setAppVolume(next);
+  }
+
+  private void setAppVolume(int percent) {
+    int clamped = AppSettings.clamp(percent, 0, 100);
+    settings.saveVolume(clamped);
+    if (player != null) player.setVolume(clamped / 100f);
+    if (sheetVolBtn != null) sheetVolBtn.setText("音量 " + clamped + "%");
+    refreshSettingsInPlace();
+  }
+
+  private void showVolumeDialog() {
+    AppSettings.Values initial = settings.load();
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(22), dp(14), dp(22), dp(8));
+
+    TextView label = new TextView(this);
+    label.setText(initial.volume() + "%");
+    label.setTextSize(18);
+    label.setTypeface(MEDIUM);
+    label.setTextColor(INK);
+    label.setGravity(Gravity.CENTER);
+    box.addView(label);
+
+    SeekBar bar = new SeekBar(this);
+    bar.setMax(100);
+    bar.setProgress(initial.volume());
+    ColorStateList accentList = ColorStateList.valueOf(ACCENT);
+    bar.setProgressTintList(accentList);
+    bar.setThumbTintList(accentList);
+    LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(-1, -2);
+    barLp.topMargin = dp(10);
+    box.addView(bar, barLp);
+
+    LinearLayout stepRow = new LinearLayout(this);
+    stepRow.setOrientation(LinearLayout.HORIZONTAL);
+    stepRow.setGravity(Gravity.CENTER);
+    LinearLayout.LayoutParams stepLp = new LinearLayout.LayoutParams(-1, -2);
+    stepLp.topMargin = dp(14);
+    int step = initial.volumeStepPercent();
+
+    TextView minus =
+        pillButton(
+            "-" + step + "%",
+            SUBTLE_BG,
+            INK,
+            14,
+            18,
+            40,
+            () -> {
+              adjustVolumeByStep(-1);
+              int cur = settings.load().volume();
+              bar.setProgress(cur);
+              label.setText(cur + "%");
+            });
+    TextView plus =
+        pillButton(
+            "+" + step + "%",
+            SUBTLE_BG,
+            INK,
+            14,
+            18,
+            40,
+            () -> {
+              adjustVolumeByStep(1);
+              int cur = settings.load().volume();
+              bar.setProgress(cur);
+              label.setText(cur + "%");
+            });
+    LinearLayout.LayoutParams plusLp = new LinearLayout.LayoutParams(-2, -2);
+    plusLp.leftMargin = dp(16);
+    stepRow.addView(minus);
+    stepRow.addView(plus, plusLp);
+    box.addView(stepRow, stepLp);
+
+    bar.setOnSeekBarChangeListener(
+        new SeekBar.OnSeekBarChangeListener() {
+          @Override
+          public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+            if (fromUser) {
+              label.setText(progress + "%");
+              setAppVolume(progress);
+            }
+          }
+
+          @Override
+          public void onStartTrackingTouch(SeekBar seekBar) {}
+
+          @Override
+          public void onStopTrackingTouch(SeekBar seekBar) {}
+        });
+
+    new AlertDialog.Builder(this)
+        .setTitle("播放音量")
+        .setView(box)
+        .setPositiveButton("确定", null)
+        .setOnDismissListener(d -> restoreCurrent())
+        .show();
+  }
+
   private void updatePlayerUi() {
     if (player == null || player.getMediaItemCount() == 0) {
-      miniPlayer.setVisibility(View.GONE);
+      updateMiniPlayerVisibility();
       if (nowPlayingDialog != null && nowPlayingDialog.isShowing()) nowPlayingDialog.dismiss();
       if (adapter != null) adapter.notifyDataSetChanged();
       return;
     }
-    CharSequence title = player.getMediaMetadata().title;
+    MediaMetadata meta = player.getMediaMetadata();
+    CharSequence title = meta.title;
     String label = title == null || title.length() == 0 ? "正在播放" : title.toString();
     miniTitle.setText(label);
     miniTitle.setContentDescription("正在播放：" + label + "，点击打开播放面板");
     miniPlayBtn.setText(player.isPlaying() ? "暂停" : "播放");
-    miniPlayer.setVisibility(View.VISIBLE);
+    updateMiniPlayerVisibility();
+
+    if (sheetTitle != null) sheetTitle.setText(label);
+    if (sheetAlbum != null) {
+      boolean isTrial = meta.extras != null && meta.extras.getBoolean("trial", false);
+      String artist = meta.artist == null ? "" : meta.artist.toString();
+      String sub = artist + (isTrial ? (artist.isEmpty() ? "试听片段" : " · 试听片段") : "");
+      sheetAlbum.setText(sub);
+      sheetAlbum.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
+    }
     if (sheetPlayBtn != null) {
       sheetPlayBtn.setText(player.isPlaying() ? "暂停" : "播放");
+    }
+    if (sheetPrevBtn != null) {
+      boolean hasPrev = player.hasPreviousMediaItem();
+      sheetPrevBtn.setEnabled(hasPrev);
+      sheetPrevBtn.setAlpha(hasPrev ? 1f : 0.35f);
+    }
+    if (sheetNextBtn != null) {
+      boolean hasNext = player.hasNextMediaItem();
+      sheetNextBtn.setEnabled(hasNext);
+      sheetNextBtn.setAlpha(hasNext ? 1f : 0.35f);
     }
     if (sheetSpeedBtn != null) {
       float sp = player.getPlaybackParameters().speed;
       sheetSpeedBtn.setText(Math.abs(sp - 1f) < 0.01f ? "倍速" : trimSpeed(sp) + "x");
+    }
+    if (sheetVolBtn != null) {
+      sheetVolBtn.setText("音量 " + settings.load().volume() + "%");
     }
     syncNowPlayingProgress();
     if (adapter != null) adapter.notifyDataSetChanged();
@@ -1216,26 +2381,23 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     panel.setPadding(dp(20), dp(20), dp(20), dp(24));
 
     MediaMetadata meta = player.getMediaMetadata();
-    TextView titleView = new TextView(this);
-    titleView.setText(meta.title == null ? "正在播放" : meta.title);
-    titleView.setTextSize(17.5f);
-    titleView.setTypeface(MEDIUM);
-    titleView.setTextColor(INK);
-    titleView.setMaxLines(2);
-    titleView.setEllipsize(TextUtils.TruncateAt.END);
-    panel.addView(titleView);
+    sheetTitle = new TextView(this);
+    sheetTitle.setText(meta.title == null ? "正在播放" : meta.title);
+    sheetTitle.setTextSize(17.5f);
+    sheetTitle.setTypeface(MEDIUM);
+    sheetTitle.setTextColor(INK);
+    sheetTitle.setMaxLines(2);
+    sheetTitle.setEllipsize(TextUtils.TruncateAt.END);
+    panel.addView(sheetTitle);
 
-    if (meta.artist != null && meta.artist.length() > 0) {
-      TextView albumView = new TextView(this);
-      albumView.setText(meta.artist);
-      albumView.setTextSize(13.5f);
-      albumView.setTextColor(MUTED);
-      albumView.setSingleLine(true);
-      albumView.setEllipsize(TextUtils.TruncateAt.END);
-      LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
-      alp.topMargin = dp(4);
-      panel.addView(albumView, alp);
-    }
+    sheetAlbum = new TextView(this);
+    sheetAlbum.setTextSize(13.5f);
+    sheetAlbum.setTextColor(MUTED);
+    sheetAlbum.setSingleLine(true);
+    sheetAlbum.setEllipsize(TextUtils.TruncateAt.END);
+    LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(-1, -2);
+    alp.topMargin = dp(4);
+    panel.addView(sheetAlbum, alp);
 
     sheetSeek = new SeekBar(this);
     sheetSeek.setMax(1000);
@@ -1268,8 +2430,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           @Override
           public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
             if (fromUser && player != null && player.getDuration() > 0) {
-              long pos = player.getDuration() * progress / 1000L;
-              sheetPos.setText(time(pos));
+              sheetPos.setText(time(player.getDuration() * progress / 1000L));
             }
           }
 
@@ -1287,23 +2448,37 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           }
         });
 
-    // Main transport controls (-15s | Play/Pause | +15s)
+    // Transport Row: Prev | -15s | Play/Pause | +15s | Next
     LinearLayout transport = new LinearLayout(this);
     transport.setOrientation(LinearLayout.HORIZONTAL);
     transport.setGravity(Gravity.CENTER);
     LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(-1, -2);
     trLp.topMargin = dp(16);
 
+    sheetPrevBtn =
+        pillButton(
+            "上一章",
+            SUBTLE_BG,
+            INK,
+            13,
+            12,
+            42,
+            () -> {
+              if (player != null && player.hasPreviousMediaItem()) player.seekToPreviousMediaItem();
+            });
     TextView rwBtn =
-        pillButton("快退15秒", SUBTLE_BG, INK, 14, 18, 44, () -> seekRelative(-15000));
+        pillButton("-15秒", SUBTLE_BG, INK, 13, 12, 42, () -> seekRelative(-15000));
+    LinearLayout.LayoutParams gapLp1 = new LinearLayout.LayoutParams(-2, -2);
+    gapLp1.leftMargin = dp(6);
+
     sheetPlayBtn =
         pillButton(
             player.isPlaying() ? "暂停" : "播放",
             ACCENT,
             Color.WHITE,
-            15.5f,
-            28,
-            48,
+            15,
+            22,
+            46,
             () -> {
               if (player == null) return;
               if (player.isPlaying()) player.pause();
@@ -1312,18 +2487,34 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                 player.play();
               }
             });
-    sheetPlayBtn.setMinWidth(dp(104));
+    sheetPlayBtn.setMinWidth(dp(84));
     LinearLayout.LayoutParams playLp = new LinearLayout.LayoutParams(-2, -2);
-    playLp.setMargins(dp(14), 0, dp(14), 0);
-    TextView ffBtn =
-        pillButton("快进15秒", SUBTLE_BG, INK, 14, 18, 44, () -> seekRelative(15000));
+    playLp.setMargins(dp(8), 0, dp(8), 0);
 
-    transport.addView(rwBtn);
+    TextView ffBtn =
+        pillButton("+15秒", SUBTLE_BG, INK, 13, 12, 42, () -> seekRelative(15000));
+    sheetNextBtn =
+        pillButton(
+            "下一章",
+            SUBTLE_BG,
+            INK,
+            13,
+            12,
+            42,
+            () -> {
+              if (player != null && player.hasNextMediaItem()) player.seekToNextMediaItem();
+            });
+    LinearLayout.LayoutParams gapLp2 = new LinearLayout.LayoutParams(-2, -2);
+    gapLp2.leftMargin = dp(6);
+
+    transport.addView(sheetPrevBtn);
+    transport.addView(rwBtn, gapLp1);
     transport.addView(sheetPlayBtn, playLp);
     transport.addView(ffBtn);
+    transport.addView(sheetNextBtn, gapLp2);
     panel.addView(transport, trLp);
 
-    // Secondary row (Speed | Sleep Timer | Optional Download)
+    // Secondary Utility Row: Speed | Volume | Timer | Optional Download
     LinearLayout tools = new LinearLayout(this);
     tools.setOrientation(LinearLayout.HORIZONTAL);
     tools.setGravity(Gravity.CENTER);
@@ -1332,9 +2523,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
     float sp = player.getPlaybackParameters().speed;
     sheetSpeedBtn =
-        flatAction(
-            Math.abs(sp - 1f) < 0.01f ? "倍速" : trimSpeed(sp) + "x", this::pickSpeed);
+        flatAction(Math.abs(sp - 1f) < 0.01f ? "倍速" : trimSpeed(sp) + "x", this::pickSpeed);
     tools.addView(sheetSpeedBtn, new LinearLayout.LayoutParams(0, -2, 1));
+
+    sheetVolBtn =
+        flatAction("音量 " + settings.load().volume() + "%", this::showVolumeDialog);
+    tools.addView(sheetVolBtn, new LinearLayout.LayoutParams(0, -2, 1));
 
     sheetTimerBtn = flatAction(timerLabel(), this::pickSleepTimer);
     tools.addView(sheetTimerBtn, new LinearLayout.LayoutParams(0, -2, 1));
@@ -1342,11 +2536,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     Bundle extras = meta.extras;
     String dlUrl = extras == null ? null : extras.getString("downloadUrl");
     if (dlUrl != null && !dlUrl.isEmpty()) {
+      long alId = extras.getLong("albumId", 0);
       long chId = extras.getLong("chapterId", System.currentTimeMillis());
       String chTitle = meta.title == null ? "音频章节" : meta.title.toString();
       String alTitle = meta.artist == null ? "" : meta.artist.toString();
       TextView dlBtn =
-          flatAction("下载", () -> downloadByUrl(chId, chTitle, alTitle, dlUrl));
+          flatAction(
+              "下载", () -> enqueueSingleNowPlayingDownload(alId, alTitle, chId, chTitle, dlUrl));
       tools.addView(dlBtn, new LinearLayout.LayoutParams(0, -2, 1));
     }
 
@@ -1362,16 +2558,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     dialog.setOnDismissListener(
         d -> {
           nowPlayingDialog = null;
+          sheetTitle = null;
+          sheetAlbum = null;
           sheetSeek = null;
           sheetPos = null;
           sheetDur = null;
+          sheetPrevBtn = null;
+          sheetNextBtn = null;
           sheetPlayBtn = null;
           sheetSpeedBtn = null;
+          sheetVolBtn = null;
           sheetTimerBtn = null;
           draggingSeek = false;
         });
     nowPlayingDialog = dialog;
-    syncNowPlayingProgress();
+    updatePlayerUi();
     dialog.show();
   }
 
@@ -1445,6 +2646,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         }
       };
 
+  // ==================== Account & Authentication ====================
+
+  private void invalidateAccountState() {
+    cancel();
+    albumFolders.clear();
+    rootCache.remove("recommend");
+    Screen searchScreen = rootCache.get("search");
+    if (searchScreen != null) {
+      searchScreen.rows.clear();
+      searchScreen.page = 0;
+      searchScreen.more = false;
+      searchScreen.loaded = false;
+    }
+  }
+
   private void syncAccountProfile(Runnable onUpdated, boolean notifyResult) {
     Protocol.Session target = api.session;
     if (target == null) return;
@@ -1517,10 +2733,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                         .setPositiveButton(
                             "退出",
                             (d2, w2) -> {
-                              cancel();
                               credentials.clear();
                               api.session = null;
-                              rootCache.remove("recommend");
+                              invalidateAccountState();
                               if (player != null) {
                                 player.stop();
                                 player.clearMediaItems();
@@ -1626,6 +2841,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                             + 999)
                         / 1000);
             send.setText(remain > 0 ? remain + "s" : "获取验证码");
+            send.setContentDescription(remain > 0 ? "重新获取（" + remain + " 秒）" : "获取验证码");
             boolean canSend = !inFlight[0] && remain == 0;
             send.setEnabled(canSend);
             send.setAlpha(canSend ? 1f : 0.5f);
@@ -1706,9 +2922,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                         if (result != null) {
                           try {
                             credentials.save(result);
-                            cancel();
                             api.session = result;
-                            rootCache.remove("recommend");
+                            invalidateAccountState();
                             if (player != null) {
                               player.stop();
                               player.clearMediaItems();
@@ -1742,6 +2957,27 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           handler.removeCallbacks(countdown);
           restoreCurrent();
         });
+  }
+
+  // ==================== Helpers & Lifecycle ====================
+
+  private void restoreCurrent() {
+    if (list == null || screen == null || screen.focus.isEmpty()) return;
+    for (int i = 0; i < screen.rows.size(); i++) {
+      if (screen.rows.get(i).key().equals(screen.focus)) {
+        final int n = i;
+        list.post(() -> focusRow(n));
+        break;
+      }
+    }
+  }
+
+  private static long parseLong(String s) {
+    try {
+      return Long.parseLong(s);
+    } catch (Exception e) {
+      return 0;
+    }
   }
 
   private TextView pillButton(
@@ -1830,6 +3066,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   protected void onSaveInstanceState(Bundle state) {
     capture();
     try {
+      state.putString("dlFilter", dlFilter);
       state.putString("screen", screen.json().toString());
       JSONArray a = new JSONArray();
       for (Screen s : back) a.put(s.json());
@@ -1843,6 +3080,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   protected void onDestroy() {
     destroyed = true;
     cancel();
+    downloads.removeListener(downloadListener);
     if (nowPlayingDialog != null && nowPlayingDialog.isShowing()) nowPlayingDialog.dismiss();
     handler.removeCallbacksAndMessages(null);
     worker.shutdownNow();
@@ -1854,7 +3092,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   protected void onResume() {
     super.onResume();
     resumed = true;
-    if (screen != null && screen.route.equals("downloads")) openDownloads();
+    if (screen != null && screen.route.equals("downloads")) {
+      syncDownloadScreenRows(false);
+    } else if (screen != null && screen.route.equals("mine")) {
+      refreshMine();
+    }
   }
 
   @Override
@@ -1876,6 +3118,27 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     super.onActivityResult(request, result, data);
     if (request == UpdateUi.INSTALL_PERMISSION && updates != null) {
       updates.returnedFromSettings();
+    } else if (request == PICK_DOWNLOAD_TREE) {
+      boolean shouldSubmit = pendingBatchAfterFolderPick;
+      pendingBatchAfterFolderPick = false;
+      if (result == RESULT_OK && data != null && data.getData() != null) {
+        Uri treeUri = data.getData();
+        try {
+          getContentResolver()
+              .takePersistableUriPermission(
+                  treeUri,
+                  Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        } catch (Exception ignored) {
+        }
+        settings.saveDownloadTreeUri(treeUri.toString());
+        refreshSettingsInPlace();
+        if (shouldSubmit) {
+          DownloadEngine.StorageTarget storage = resolveConfiguredStorage();
+          if (storage != null) enqueueSelectedBatch(storage);
+        }
+      } else if (shouldSubmit) {
+        toast("未选择保存文件夹，尚未开始下载");
+      }
     }
   }
 }

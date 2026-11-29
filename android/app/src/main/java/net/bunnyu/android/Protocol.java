@@ -7,8 +7,67 @@ import javax.crypto.Cipher;
 import javax.crypto.spec.*;
 import org.json.*;
 
-/** Port of BunnyU.Core response and permission rules. No API credentials live here. */
+/** Port of BunnyU.Core response, quality selection, file naming, and permission rules. */
 public final class Protocol {
+  public enum PlaybackQuality {
+    DEFAULT("默认（低到高）"),
+    HIGH("高音质优先"),
+    HIGHEST("最高音质（高到低）");
+
+    public final String label;
+
+    PlaybackQuality(String label) {
+      this.label = label;
+    }
+
+    public static PlaybackQuality fromOrdinal(int index) {
+      PlaybackQuality[] all = values();
+      return index >= 0 && index < all.length ? all[index] : DEFAULT;
+    }
+  }
+
+  public enum DownloadQuality {
+    HIGHEST("最高音质（FLAC 优先）"),
+    HIGH("高音质 MP3"),
+    NORMAL("普通 MP3");
+
+    public final String label;
+
+    DownloadQuality(String label) {
+      this.label = label;
+    }
+
+    public static DownloadQuality fromOrdinal(int index) {
+      DownloadQuality[] all = values();
+      return index >= 0 && index < all.length ? all[index] : HIGHEST;
+    }
+  }
+
+  public record Streams(
+      String normalPlay, String normalDownload, String high, String lossless, String original) {
+    public String selectPlay(PlaybackQuality quality) {
+      String[] candidates =
+          switch (quality) {
+            case HIGHEST -> new String[] {lossless, high, normalPlay, original};
+            case HIGH -> new String[] {high, normalPlay, lossless, original};
+            case DEFAULT -> new String[] {normalPlay, high, lossless, original};
+          };
+      for (String c : candidates) if (http(c)) return c;
+      return "";
+    }
+
+    public String selectDownload(DownloadQuality quality) {
+      String[] candidates =
+          switch (quality) {
+            case NORMAL -> new String[] {normalDownload, original};
+            case HIGH -> new String[] {high, normalDownload, original};
+            case HIGHEST -> new String[] {lossless, high, normalDownload, original};
+          };
+      for (String c : candidates) if (direct(c)) return c;
+      return "";
+    }
+  }
+
   public record Session(long id, String token, String mobile, String nickname) {
     public Session {
       mobile = mobile == null ? "" : mobile.trim();
@@ -76,12 +135,27 @@ public final class Protocol {
   public record Chapter(
       long id,
       String title,
-      String url,
-      String download,
+      Streams streams,
       boolean restricted,
       boolean unlocked,
       long trialMs,
       long durationSec) {
+    public String url() {
+      return streams.selectPlay(PlaybackQuality.DEFAULT);
+    }
+
+    public String playUrl(PlaybackQuality quality) {
+      return streams.selectPlay(quality);
+    }
+
+    public String download() {
+      return streams.selectDownload(DownloadQuality.HIGHEST);
+    }
+
+    public String downloadUrl(DownloadQuality quality) {
+      return streams.selectDownload(quality);
+    }
+
     public boolean locked() {
       return restricted && !unlocked && trialMs <= 0;
     }
@@ -91,7 +165,18 @@ public final class Protocol {
     }
 
     public boolean downloadable() {
-      return !locked() && !trial() && !download.isEmpty();
+      return unavailableReason(DownloadQuality.HIGHEST).isEmpty();
+    }
+
+    public boolean downloadable(DownloadQuality quality) {
+      return unavailableReason(quality).isEmpty();
+    }
+
+    public String unavailableReason(DownloadQuality quality) {
+      if (locked()) return "需购买或会员";
+      if (trial()) return "仅试听";
+      if (downloadUrl(quality).isEmpty()) return "仅流媒体";
+      return "";
     }
 
     public String badge() {
@@ -239,40 +324,104 @@ public final class Protocol {
       }
     } catch (Exception ignored) {
     }
-    String play =
-        find(
-            sources,
-            false,
-            "url_m3u8_normal",
-            "url_mp3_normal",
-            "url_mp3_higher",
-            "url_flac",
-            "url");
-    String download = find(sources, true, "url_flac", "url_mp3_higher", "url_mp3_normal", "url");
-    if (play.isEmpty()) play = original;
-    if (download.isEmpty() && direct(original)) download = original;
+    String directUrl = find(sources, false, "url");
+    String resolvedOriginal = !directUrl.isEmpty() ? directUrl : original;
+    Streams streams =
+        new Streams(
+            find(sources, false, "url_m3u8_normal", "url_mp3_normal"),
+            find(sources, true, "url_mp3_normal"),
+            find(sources, false, "url_mp3_higher"),
+            find(sources, false, "url_flac"),
+            resolvedOriginal);
     return new Chapter(
         id,
         text(sound, "full_name", "fullName", "name"),
-        play,
-        download,
+        streams,
         restricted,
         unlocked,
         trial * 1000,
         duration);
   }
 
-  static String find(List<JSONObject> sources, boolean direct, String... keys) {
+  public static String safeName(String value) {
+    if (value == null) return "未命名";
+    String invalid = "<>:\"/\\|?*";
+    StringBuilder sb = new StringBuilder();
+    for (int i = 0; i < value.length() && sb.length() < 90; i++) {
+      char c = value.charAt(i);
+      if (Character.isISOControl(c) || invalid.indexOf(c) >= 0) sb.append('_');
+      else sb.append(c);
+    }
+    String name = sb.toString().trim();
+    while (name.endsWith(".")) name = name.substring(0, name.length() - 1).trim();
+    if (name.isEmpty()) return "未命名";
+    int dot = name.indexOf('.');
+    String stem = (dot >= 0 ? name.substring(0, dot) : name).trim().toUpperCase(Locale.ROOT);
+    if (Set.of("CON", "PRN", "AUX", "NUL").contains(stem)
+        || (stem.length() == 4
+            && (stem.startsWith("COM") || stem.startsWith("LPT"))
+            && "123456789\u00B9\u00B2\u00B3".indexOf(stem.charAt(3)) >= 0)) {
+      name = "_" + name;
+    }
+    return name;
+  }
+
+  public static String stripAudioExtension(String name) {
+    String lower = name.toLowerCase(Locale.ROOT);
+    for (String ext : new String[] {".mp3", ".wav", ".flac", ".ogg", ".m4a", ".aac"}) {
+      if (lower.endsWith(ext) && name.length() > ext.length()) {
+        return safeName(name.substring(0, name.length() - ext.length()));
+      }
+    }
+    return safeName(name);
+  }
+
+  public static String audioExtension(byte[] data, int len) throws IllegalArgumentException {
+    if (len >= 3 && data[0] == 'I' && data[1] == 'D' && data[2] == '3') return ".mp3";
+    if (len >= 4 && data[0] == 'f' && data[1] == 'L' && data[2] == 'a' && data[3] == 'C')
+      return ".flac";
+    if (len >= 4 && data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S')
+      return ".ogg";
+    if (len >= 12
+        && data[0] == 'R'
+        && data[1] == 'I'
+        && data[2] == 'F'
+        && data[3] == 'F'
+        && data[8] == 'W'
+        && data[9] == 'A'
+        && data[10] == 'V'
+        && data[11] == 'E') return ".wav";
+    if (len >= 12 && data[4] == 'f' && data[5] == 't' && data[6] == 'y' && data[7] == 'p')
+      return ".m4a";
+    if (len >= 2 && (data[0] & 0xFF) == 0xFF && (data[1] & 0xE0) == 0xE0) {
+      return (data[1] & 0xF6) == 0xF0 ? ".aac" : ".mp3";
+    }
+    throw new IllegalArgumentException("响应不是支持的音频文件，暂不支持仅有 HLS 分段的章节。");
+  }
+
+  public static String mimeForExtension(String ext) {
+    return switch (ext) {
+      case ".flac" -> "audio/flac";
+      case ".ogg" -> "audio/ogg";
+      case ".wav" -> "audio/wav";
+      case ".m4a" -> "audio/mp4";
+      case ".aac" -> "audio/aac";
+      default -> "audio/mpeg";
+    };
+  }
+
+  static String find(List<JSONObject> sources, boolean directOnly, String... keys) {
     for (String key : keys)
       for (JSONObject source : sources) {
         String v = text(source, key);
-        if (direct ? direct(v) : http(v)) return v;
+        if (directOnly ? direct(v) : http(v)) return v;
       }
     return "";
   }
 
   public static boolean http(String v) {
     try {
+      if (v == null || v.isEmpty()) return false;
       URI u = new URI(v);
       return ("http".equalsIgnoreCase(u.getScheme()) || "https".equalsIgnoreCase(u.getScheme()))
           && u.getHost() != null;
@@ -281,7 +430,7 @@ public final class Protocol {
     }
   }
 
-  static boolean direct(String v) {
+  public static boolean direct(String v) {
     if (!http(v)) return false;
     String p = URI.create(v).getPath().toLowerCase(Locale.ROOT);
     return !p.endsWith(".m3u8") && !p.endsWith(".m3u");

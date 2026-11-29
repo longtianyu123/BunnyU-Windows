@@ -35,6 +35,9 @@ public final class PlaybackService extends MediaSessionService {
         true);
     player.setHandleAudioBecomingNoisy(true);
     player.setWakeMode(C.WAKE_MODE_LOCAL);
+    int savedVol = new AppSettings(this).load().volume();
+    player.setVolume(savedVol / 100f);
+
     PendingIntent open =
         PendingIntent.getActivity(
             this,
