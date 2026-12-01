@@ -58,8 +58,8 @@ public final class UpdateTransfer {
         verify(target, size, sha);
         return threads;
       } catch (Exception error) {
-        if (error instanceof InterruptedException) {
-          Thread.currentThread().interrupt();
+        if (error instanceof InterruptedException || Thread.currentThread().isInterrupted()) {
+          if (error instanceof InterruptedException) Thread.currentThread().interrupt();
           throw error;
         }
         progress.accept(0);
@@ -169,5 +169,38 @@ public final class UpdateTransfer {
     for (byte value : digest.digest())
       hex.append(String.format(java.util.Locale.ROOT, "%02x", value & 255));
     if (!hex.toString().equals(sha)) throw new SecurityException("安装包 SHA-256 校验失败");
+  }
+
+  /** Sliding-window download speed calculator (~1.8s window) for smooth live speed display. */
+  static final class SpeedTracker {
+    private record Sample(long timeMs, long bytes) {}
+
+    private final ArrayDeque<Sample> samples = new ArrayDeque<>();
+    private long lastSpeed = 0;
+
+    synchronized long onProgress(long nowMs, long doneBytes) {
+      if (doneBytes <= 0 || (!samples.isEmpty() && doneBytes < samples.peekLast().bytes())) {
+        samples.clear();
+        samples.addLast(new Sample(nowMs, Math.max(0, doneBytes)));
+        lastSpeed = 0;
+        return 0;
+      }
+      if (samples.isEmpty()) {
+        samples.addLast(new Sample(nowMs, doneBytes));
+        return 0;
+      }
+      samples.addLast(new Sample(nowMs, doneBytes));
+      while (samples.size() > 2 && nowMs - samples.peekFirst().timeMs() > 1800L) {
+        samples.removeFirst();
+      }
+      Sample base = samples.peekFirst();
+      long dtMs = nowMs - base.timeMs();
+      long dBytes = doneBytes - base.bytes();
+      if (dtMs < 60 || dBytes <= 0) {
+        return lastSpeed;
+      }
+      lastSpeed = dBytes * 1000L / dtMs;
+      return lastSpeed;
+    }
   }
 }

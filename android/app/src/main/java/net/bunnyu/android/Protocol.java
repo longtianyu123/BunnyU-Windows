@@ -49,9 +49,9 @@ public final class Protocol {
     public String selectPlay(PlaybackQuality quality) {
       String[] candidates =
           switch (quality) {
-            case HIGHEST -> new String[] {lossless, high, normalPlay, original};
-            case HIGH -> new String[] {high, normalPlay, lossless, original};
-            case DEFAULT -> new String[] {normalPlay, high, lossless, original};
+            case HIGHEST -> new String[] {lossless, high, normalDownload, original, normalPlay};
+            case HIGH -> new String[] {high, normalDownload, normalPlay, lossless, original};
+            case DEFAULT -> new String[] {normalPlay, normalDownload, high, lossless, original};
           };
       for (String c : candidates) if (http(c)) return c;
       return "";
@@ -122,6 +122,26 @@ public final class Protocol {
       if (hasSvip()) return "超级会员";
       if (hasVip()) return "VIP会员";
       return "";
+    }
+
+    public String vipStatusLabel(long nowSec) {
+      if (hasSvip(nowSec)) return "超级会员";
+      if (hasVip(nowSec)) return "VIP会员";
+      return "未开通";
+    }
+
+    public String vipStatusLabel() {
+      return vipStatusLabel(System.currentTimeMillis() / 1000L);
+    }
+
+    public String vipExpiryLabel(long nowSec) {
+      if (hasSvip(nowSec)) return formatEpochDate(svipExpireAt);
+      if (hasVip(nowSec)) return formatEpochDate(vipExpireAt);
+      return "未开通";
+    }
+
+    public String vipExpiryLabel() {
+      return vipExpiryLabel(System.currentTimeMillis() / 1000L);
     }
 
     public String vipDetailText() {
@@ -233,6 +253,14 @@ public final class Protocol {
       return streams.selectDownload(quality);
     }
 
+    public String playFormat(PlaybackQuality quality) {
+      return streamFormat(playUrl(quality));
+    }
+
+    public String downloadFormat(DownloadQuality quality) {
+      return streamFormat(downloadUrl(quality));
+    }
+
     public boolean locked() {
       return restricted() && !unlocked && trialMs <= 0;
     }
@@ -260,19 +288,80 @@ public final class Protocol {
       return "";
     }
 
-    public String badge() {
-      if (locked()) {
-        if (buyoutOrDemand) return "付费";
-        if (svipRequired && !vipRequired) return "SVIP";
-        return "VIP";
-      }
-      if (trial()) return "试听";
+    public String durationText() {
       if (durationSec <= 0) return "";
       long mins = durationSec / 60, secs = durationSec % 60;
       return mins >= 60
           ? String.format(Locale.ROOT, "%d:%02d:%02d", mins / 60, mins % 60, secs)
           : String.format(Locale.ROOT, "%d:%02d", mins, secs);
     }
+
+    public String badge() {
+      return badge(PlaybackQuality.DEFAULT);
+    }
+
+    public String badge(PlaybackQuality quality) {
+      if (locked()) {
+        if (buyoutOrDemand) return "付费";
+        if (svipRequired && !vipRequired) return "SVIP";
+        return "VIP";
+      }
+      if (trial()) return "试听";
+      String fmt = playFormat(quality);
+      String dur = durationText();
+      if (!fmt.isEmpty() && !dur.isEmpty()) return fmt + " · " + dur;
+      if (!fmt.isEmpty()) return fmt;
+      return dur;
+    }
+  }
+
+  public static PlaybackQuality defaultPlaybackQuality(Session session, long nowSec) {
+    return session != null && session.hasVip(nowSec)
+        ? PlaybackQuality.HIGHEST
+        : PlaybackQuality.DEFAULT;
+  }
+
+  public static PlaybackQuality defaultPlaybackQuality(Session session) {
+    return defaultPlaybackQuality(session, System.currentTimeMillis() / 1000L);
+  }
+
+  public static String streamFormat(String url) {
+    if (!http(url)) return "";
+    try {
+      String path = URI.create(url).getPath();
+      if (path == null) return "";
+      String lower = path.toLowerCase(Locale.ROOT);
+      if (lower.endsWith(".flac")) return "FLAC";
+      if (lower.endsWith(".wav")) return "WAV";
+      if (lower.endsWith(".mp3")) return "MP3";
+      if (lower.endsWith(".m4a") || lower.endsWith(".mp4")) return "M4A";
+      if (lower.endsWith(".aac")) return "AAC";
+      if (lower.endsWith(".ogg")) return "OGG";
+    } catch (Exception ignored) {
+    }
+    return "";
+  }
+
+  public static String formatBytesSize(long bytes) {
+    if (bytes <= 0) return "0 B";
+    if (bytes >= 1024L * 1024L) {
+      return String.format(Locale.ROOT, "%.2f MB", bytes / 1048576d);
+    }
+    if (bytes >= 1024L) {
+      return String.format(Locale.ROOT, "%.0f KB", bytes / 1024d);
+    }
+    return bytes + " B";
+  }
+
+  public static String formatSpeed(long bytesPerSec) {
+    if (bytesPerSec <= 0) return "计算中…";
+    if (bytesPerSec >= 1024L * 1024L) {
+      return String.format(Locale.ROOT, "%.2f MB/s", bytesPerSec / 1048576d);
+    }
+    if (bytesPerSec >= 1024L) {
+      return String.format(Locale.ROOT, "%.0f KB/s", bytesPerSec / 1024d);
+    }
+    return bytesPerSec + " B/s";
   }
 
   static boolean computeUnlocked(
@@ -383,11 +472,12 @@ public final class Protocol {
     if (!hasProfileFields) return null;
 
     long id = number(o, "user_id", "userId", "id");
+    String nick = text(o, "nickname", "nick_name", "user_name", "username");
+    String phone = text(o, "mobile", "phone", "tel");
+    if (id <= 0 && nick.isBlank() && phone.isBlank()) return null;
     if (id > 0 && id != session.id()) {
       throw new JSONException("账号资料与当前登录账号不一致。");
     }
-    String nick = text(o, "nickname", "nick_name", "user_name", "username");
-    String phone = text(o, "mobile", "phone", "tel");
 
     boolean hasVipMetadata =
         o.has("vipEndSeconds")

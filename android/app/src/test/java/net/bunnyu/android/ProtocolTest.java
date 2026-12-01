@@ -225,4 +225,57 @@ public class ProtocolTest {
         IllegalArgumentException.class,
         () -> Protocol.audioExtension("<html>error</html>".getBytes(), 18));
   }
+
+  @Test
+  public void vipMemberDefaultsToHighestQualityAndDisplaysAudioFormat() throws Exception {
+    long now = System.currentTimeMillis() / 1000L;
+    var guest = new Protocol.Session(10, "tok", "13800138000", "普通听友", 0, 0);
+    var vip = new Protocol.Session(10, "tok", "13800138000", "会员听友", now + 86400L * 30, 0);
+    var svip =
+        new Protocol.Session(
+            10, "tok", "13800138000", "超会听友", now + 86400L * 30, now + 86400L * 60);
+
+    assertEquals(Protocol.PlaybackQuality.DEFAULT, Protocol.defaultPlaybackQuality(guest, now));
+    assertEquals(Protocol.PlaybackQuality.HIGHEST, Protocol.defaultPlaybackQuality(vip, now));
+    assertEquals("未开通", guest.vipStatusLabel(now));
+    assertEquals("未开通", guest.vipExpiryLabel(now));
+    assertEquals("VIP会员", vip.vipStatusLabel(now));
+    assertTrue(vip.vipExpiryLabel(now).matches("\\d{4}-\\d{2}-\\d{2}"));
+    assertEquals("超级会员", svip.vipStatusLabel(now));
+
+    var flacChapter =
+        Protocol.chapter(
+            new JSONObject()
+                .put("id", 101)
+                .put("is_vip", 1)
+                .put(
+                    "soundInfo",
+                    new JSONObject()
+                        .put("name", "第二集")
+                        .put("duration", 651)
+                        .put("url_m3u8_normal", "https://cdn.example.com/ep2.m3u8")
+                        .put("url_mp3_higher", "https://cdn.example.com/ep2.mp3")
+                        .put("url_flac", "https://cdn.example.com/ep2.flac")),
+            vip);
+    assertEquals("FLAC · 10:51", flacChapter.badge(Protocol.defaultPlaybackQuality(vip, now)));
+    assertEquals("MP3 · 10:51", flacChapter.badge(Protocol.PlaybackQuality.HIGH));
+    assertEquals("VIP", flacChapter.withSession(guest).badge(Protocol.PlaybackQuality.HIGHEST));
+
+    var wavChapter =
+        Protocol.chapter(
+            new JSONObject()
+                .put("id", 102)
+                .put(
+                    "soundInfo",
+                    new JSONObject()
+                        .put("name", "第三集")
+                        .put("duration", 929)
+                        .put("url_flac", "http://cdn.example.com/ep3.wav")),
+            vip);
+    assertEquals("WAV · 15:29", wavChapter.badge(Protocol.PlaybackQuality.HIGHEST));
+
+    assertEquals("4.00 MB", Protocol.formatBytesSize(4 * 1024 * 1024L));
+    assertEquals("2.50 MB/s", Protocol.formatSpeed((long) (2.5 * 1024 * 1024)));
+    assertEquals("512 KB/s", Protocol.formatSpeed(512 * 1024L));
+  }
 }

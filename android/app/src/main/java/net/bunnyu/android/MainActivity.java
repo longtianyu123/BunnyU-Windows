@@ -210,7 +210,15 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       prefs.edit().putString("device", device).apply();
     }
     api = new Api(device, credentials.load());
-    updates = new UpdateUi(this);
+    updates =
+        new UpdateUi(
+            this,
+            () -> {
+              if (!destroyed && screen != null && screen.route.equals("mine")) {
+                refreshMine();
+              }
+            });
+    updates.attach();
     buildUi();
 
     if (saved != null) {
@@ -236,6 +244,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       syncDownloadScreenRows(true);
     } else if (screen.route.equals("settings")) {
       screen = buildSettingsScreen();
+    } else if (screen.route.equals("account")) {
+      screen = api.session != null ? buildAccountScreen() : rootScreen("mine");
     }
     render(false);
     if ((screen.route.equals("recommend")
@@ -278,9 +288,17 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     handler.postDelayed(periodicUpdateCheck, SIX_HOURS_MS);
     if (api.session != null) syncAccountProfile(null, false);
     updates.firstRun();
+    updates.handleNotificationIntent(getIntent());
     if (settings.load().autoCheckUpdates()) {
       triggerQuietUpdateCheck();
     }
+  }
+
+  @Override
+  protected void onNewIntent(Intent intent) {
+    super.onNewIntent(intent);
+    setIntent(intent);
+    if (updates != null) updates.handleNotificationIntent(intent);
   }
 
   private final Runnable periodicUpdateCheck =
@@ -296,15 +314,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       };
 
   private void triggerQuietUpdateCheck() {
-    UpdateService.checkQuietly(
-        this,
-        () ->
-            runOnUiThread(
-                () -> {
-                  if (!destroyed && screen != null && screen.route.equals("mine")) {
-                    refreshMine();
-                  }
-                }));
+    UpdateService.checkQuietly(this, null);
   }
 
   private void buildUi() {
@@ -649,7 +659,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private void refreshCurrentScreen() {
     if (busy || screen == null) return;
     screen.autoPageFailed = false;
-    if (screen.route.equals("chapters")) {
+    if (screen.route.equals("account")) {
+      syncAccountProfile(null, true);
+    } else if (screen.route.equals("chapters")) {
       load(false);
     } else if (Set.of("recommend", "categories", "category", "search").contains(screen.route)) {
       if (screen.route.equals("search") && screen.arg.isEmpty()) return;
@@ -699,9 +711,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       s.rows.add(
           new Protocol.Entry(
               "account",
+              "账号信息",
+              "",
               api.session.displayName(),
-              api.session.summarySubtitle(),
-              "详情",
               "action",
               new JSONObject()));
     }
@@ -716,9 +728,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             new JSONObject()));
     s.rows.add(new Protocol.Entry("history", "最近播放", "", "", "action", new JSONObject()));
     s.rows.add(new Protocol.Entry("settings", "设置", "", "", "action", new JSONObject()));
-    String ver = UpdateService.installedName(this);
-    String updateMeta =
-        updates != null && updates.hasReadyUpdate() ? "点击安装新版" : (ver.isEmpty() ? "" : "v" + ver);
+    String updateMeta = updates != null ? updates.mineSummary() : "";
     s.rows.add(new Protocol.Entry("updates", "检查更新", "", updateMeta, "action", new JSONObject()));
     return s;
   }
@@ -781,6 +791,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       fresh.top = screen.top;
       fresh.offset = screen.offset;
       screen = fresh;
+    } else if (screen.route.equals("account")) {
+      if (api.session != null) {
+        Screen fresh = buildAccountScreen();
+        fresh.focus = screen.focus;
+        fresh.top = screen.top;
+        fresh.offset = screen.offset;
+        screen = fresh;
+      } else {
+        screen = rootScreen("mine");
+      }
+    } else if (screen.route.equals("chapters")) {
+      AlbumCache cache = albumFolders.get(parseLong(screen.arg));
+      if (cache != null && !cache.chapters.isEmpty()) {
+        screen.rows = chaptersToEntries(cache.chapters);
+      }
     } else if (screen.route.equals("downloads")) {
       syncDownloadScreenRows(true);
     }
@@ -804,7 +829,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       backBtn.setVisibility(back.isEmpty() && screen.isRoot() ? View.GONE : View.VISIBLE);
 
       boolean canRefresh =
-          Set.of("recommend", "categories", "category", "chapters").contains(screen.route);
+          Set.of("recommend", "categories", "category", "chapters", "account")
+              .contains(screen.route);
       headerRefreshBtn.setVisibility(canRefresh ? View.VISIBLE : View.GONE);
 
       if (screen.route.equals("chapters")) {
@@ -1033,7 +1059,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             (e.kind().equals("chapter") && Protocol.chapter(e.raw(), api.session).locked())
                 || (e.kind().equals("batchChapter") && e.raw().optBoolean("disabled", false));
 
-        if (isPlayingChapter) {
+        if ("dangerAction".equals(e.kind())) {
+          h.title.setTextColor(DANGER);
+          h.title.setTypeface(MEDIUM);
+        } else if (isPlayingChapter) {
           h.title.setTextColor(ACCENT);
           h.title.setTypeface(MEDIUM);
         } else if (isDimmed) {
@@ -1055,12 +1084,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           h.meta.setVisibility(View.GONE);
         } else {
           h.meta.setText(e.meta());
+          boolean isCheckedBatch =
+              e.kind().equals("batchChapter") && e.raw().optBoolean("checked", false);
           boolean highlightMeta =
-              "点击安装新版".equals(e.meta())
-                  || "已勾选".equals(e.meta())
-                  || "开启".equals(e.meta());
+              e.meta().startsWith("点击安装")
+                  || e.meta().startsWith("发现新版")
+                  || isCheckedBatch
+                  || "开启".equals(e.meta())
+                  || ("acc_vip".equals(e.key()) && !"未开通".equals(e.meta()));
           h.meta.setTextColor(highlightMeta ? ACCENT : MUTED);
-          h.meta.setTypeface("已勾选".equals(e.meta()) ? MEDIUM : Typeface.DEFAULT);
+          h.meta.setTypeface(isCheckedBatch ? MEDIUM : Typeface.DEFAULT);
           h.meta.setVisibility(View.VISIBLE);
         }
 
@@ -1070,9 +1103,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
               public void onInitializeAccessibilityNodeInfo(
                   View host, AccessibilityNodeInfo info) {
                 super.onInitializeAccessibilityNodeInfo(host, info);
-                if (e.kind().equals("batchChapter") && !e.raw().optBoolean("disabled", false)) {
+                if ("info".equals(e.kind())) {
+                  info.setClickable(false);
+                  info.removeAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK);
+                } else if (e.kind().equals("batchChapter")
+                    && !e.raw().optBoolean("disabled", false)) {
                   info.setCheckable(true);
-                  info.setChecked("已勾选".equals(e.meta()));
+                  info.setChecked(e.raw().optBoolean("checked", false));
                 } else if (e.kind().equals("chapter")
                     && Protocol.chapter(e.raw(), api.session).downloadable()) {
                   info.addAction(
@@ -1120,14 +1157,17 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       case "batchChapter" -> toggleBatchItem(e);
       case "downloadRecord" -> showDownloadDetails(e.key());
       case "setting" -> handleSettingClick(e.key());
+      case "dangerAction" -> {
+        if ("acc_logout".equals(e.key())) confirmLogout();
+      }
       case "action" -> {
         switch (e.key()) {
           case "login" -> login();
-          case "account" -> showAccountDialog();
+          case "account" -> openAccountScreen();
           case "downloads" -> openDownloadManager();
           case "history" -> openHistory();
           case "settings" -> open(buildSettingsScreen());
-          case "updates" -> updates.checkOrInstall(this::refreshMine);
+          case "updates" -> updates.onUserTapCheckUpdate();
         }
       }
     }
@@ -1165,11 +1205,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
   private List<Protocol.Entry> chaptersToEntries(List<Protocol.Chapter> chapters) {
     Protocol.Session curSession = api.session;
+    Protocol.PlaybackQuality playQ = settings.effectivePlaybackQuality(curSession);
     List<Protocol.Entry> entries = new ArrayList<>(chapters.size());
     for (Protocol.Chapter rawChapter : chapters) {
       Protocol.Chapter c = rawChapter.withSession(curSession);
       JSONObject raw = chapterToJson(c);
-      entries.add(new Protocol.Entry("chapter:" + c.id(), c.title(), "", c.badge(), "chapter", raw));
+      entries.add(
+          new Protocol.Entry("chapter:" + c.id(), c.title(), "", c.badge(playQ), "chapter", raw));
     }
     return entries;
   }
@@ -1425,7 +1467,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       return;
     }
     AppSettings.Values pref = settings.load();
-    String targetUrl = target.playUrl(pref.playbackQuality());
+    Protocol.PlaybackQuality playQ = settings.effectivePlaybackQuality(api.session);
+    String targetUrl = target.playUrl(playQ);
     if (targetUrl.isEmpty()) {
       toast("该章节暂无可用音源");
       return;
@@ -1436,7 +1479,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     AlbumCache cache = albumFolders.get(albumId);
 
     if (target.trial() || cache == null || cache.chapters.isEmpty()) {
-      player.setMediaItem(buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()));
+      player.setMediaItem(
+          buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()));
       player.prepare();
       player.play();
     } else {
@@ -1455,7 +1499,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         int start = idx;
         while (start > 0) {
           Protocol.Chapter prev = cache.chapters.get(start - 1).withSession(api.session);
-          if (prev.locked() || prev.trial() || prev.playUrl(pref.playbackQuality()).isEmpty()) break;
+          if (prev.locked() || prev.trial() || prev.playUrl(playQ).isEmpty()) break;
           start--;
         }
         List<MediaItem> queue = new ArrayList<>();
@@ -1463,7 +1507,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         for (int i = start; i < cache.chapters.size(); i++) {
           Protocol.Chapter ch = cache.chapters.get(i).withSession(api.session);
           if (ch.locked() || ch.trial()) break;
-          String u = ch.playUrl(pref.playbackQuality());
+          String u = ch.playUrl(playQ);
           if (u.isEmpty()) break;
           if (i == idx) startIndexInQueue = queue.size();
           queue.add(buildMediaItem(ch, u, albumId, albumTitle, pref.downloadQuality()));
@@ -1488,6 +1532,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     extras.putLong("albumId", albumId);
     extras.putLong("chapterId", c.id());
     extras.putBoolean("trial", c.trial());
+    String playFmt = Protocol.streamFormat(playUrl);
+    if (!playFmt.isEmpty()) {
+      extras.putString("format", playFmt);
+    }
     String dlUrl = c.downloadable(dlQ) ? c.downloadUrl(dlQ) : c.download();
     if (c.downloadable() && !dlUrl.isEmpty()) {
       extras.putString("downloadUrl", dlUrl);
@@ -1581,10 +1629,12 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       boolean disabled = !reason.isEmpty();
       if (disabled) batchCheckedIds.remove(c.id());
       boolean checked = !disabled && batchCheckedIds.contains(c.id());
-      String meta = disabled ? reason : (checked ? "已勾选" : "未勾选");
+      String fmt = disabled ? "" : c.downloadFormat(q);
+      String checkText = checked ? "已勾选" : "未勾选";
+      String meta = disabled ? reason : (fmt.isEmpty() ? checkText : fmt + " · " + checkText);
       JSONObject raw = new JSONObject();
       try {
-        raw.put("chapterId", c.id()).put("disabled", disabled);
+        raw.put("chapterId", c.id()).put("disabled", disabled).put("checked", checked);
       } catch (JSONException ignored) {
       }
       rows.add(new Protocol.Entry("batch:" + c.id(), c.title(), "", meta, "batchChapter", raw));
@@ -2025,12 +2075,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             new JSONObject()));
 
     s.rows.add(new Protocol.Entry("hdr_playback", "播放", "", "", "header", new JSONObject()));
+    Protocol.PlaybackQuality activePlayQ = settings.effectivePlaybackQuality(api.session);
     s.rows.add(
         new Protocol.Entry(
             "playQuality",
             "默认播放音质",
-            "下次播放生效",
-            v.playbackQuality().label,
+            "会员默认最高音质，手动修改后下次播放生效",
+            activePlayQ.label,
             "setting",
             new JSONObject()));
     s.rows.add(
@@ -2121,16 +2172,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             .setItems(
                 labels,
                 (d, i) -> {
-                  settings.save(
-                      new AppSettings.Values(
-                          v.downloadTreeUri(),
-                          v.downloadCompleteSound(),
-                          v.volumeStepPercent(),
-                          v.concurrentDownloads(),
-                          v.autoCheckUpdates(),
-                          all[i],
-                          v.downloadQuality(),
-                          v.volume()));
+                  settings.savePlaybackQuality(all[i]);
                   refreshSettingsInPlace();
                 })
             .setOnDismissListener(d -> restoreCurrent())
@@ -2353,8 +2395,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     if (sheetTitle != null) sheetTitle.setText(label);
     if (sheetAlbum != null) {
       boolean isTrial = meta.extras != null && meta.extras.getBoolean("trial", false);
+      String fmt = meta.extras == null ? "" : meta.extras.getString("format", "");
       String artist = meta.artist == null ? "" : meta.artist.toString();
-      String sub = artist + (isTrial ? (artist.isEmpty() ? "试听片段" : " · 试听片段") : "");
+      List<String> parts = new ArrayList<>();
+      if (!artist.isEmpty()) parts.add(artist);
+      if (!fmt.isEmpty()) parts.add(fmt);
+      if (isTrial) parts.add("试听片段");
+      String sub = String.join(" · ", parts);
       sheetAlbum.setText(sub);
       sheetAlbum.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
     }
@@ -2648,7 +2695,6 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         @Override
         public void run() {
           if (destroyed) return;
-          if (resumed && updates != null) updates.maybePrompt();
           long end = getSharedPreferences("settings", 0).getLong("sleepEnd", 0);
           if (end > 0 && System.currentTimeMillis() >= end) {
             if (player != null) player.pause();
@@ -2724,6 +2770,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                       adapter.notifyDataSetChanged();
                     }
                   }
+                  refreshAccountInPlace();
                   refreshMine();
                   if (onUpdated != null) onUpdated.run();
                   if (notifyResult) toast("资料已更新");
@@ -2737,76 +2784,68 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         });
   }
 
-  private String formatAccountDetails(Protocol.Session s) {
-    if (s == null) return "";
-    StringBuilder sb = new StringBuilder();
-    sb.append("账号名称：").append(s.displayName());
-    sb.append("\n会员状态：").append(s.vipDetailText());
-    sb.append("\n账号 ID：").append(s.id());
-    String masked = s.maskedMobile();
+  private Screen buildAccountScreen() {
+    Screen s = new Screen("账号信息", "account", "");
+    s.loaded = true;
+    Protocol.Session cur = api.session;
+    if (cur == null) return s;
+    s.rows.add(
+        new Protocol.Entry("acc_name", "账号昵称", "", cur.displayName(), "info", new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry("acc_vip", "会员信息", "", cur.vipStatusLabel(), "info", new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "acc_expire", "有效期", "", cur.vipExpiryLabel(), "info", new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
+            "acc_id", "账号 ID", "", String.valueOf(cur.id()), "info", new JSONObject()));
+    String masked = cur.maskedMobile();
     if (!masked.isEmpty()) {
-      sb.append("\n手机号：").append(masked);
+      s.rows.add(new Protocol.Entry("acc_mobile", "手机号", "", masked, "info", new JSONObject()));
     }
-    return sb.toString();
+    s.rows.add(new Protocol.Entry("acc_logout", "退出登录", "", "", "dangerAction", new JSONObject()));
+    return s;
   }
 
-  private void showAccountDialog() {
+  private void refreshAccountInPlace() {
+    if (screen != null && screen.route.equals("account") && api.session != null) {
+      Screen updated = buildAccountScreen();
+      updated.focus = screen.focus;
+      updated.top = screen.top;
+      updated.offset = screen.offset;
+      screen = updated;
+      adapter.notifyDataSetChanged();
+    }
+  }
+
+  private void openAccountScreen() {
     if (api.session == null) return;
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    box.setPadding(dp(22), dp(14), dp(22), dp(6));
+    open(buildAccountScreen());
+    syncAccountProfile(null, false);
+  }
 
-    TextView infoView = new TextView(this);
-    infoView.setText(formatAccountDetails(api.session));
-    infoView.setTextSize(15.5f);
-    infoView.setTextColor(INK);
-    infoView.setLineSpacing(dpF(6), 1f);
-    infoView.setFocusable(true);
-    box.addView(infoView);
-
-    AlertDialog dialog =
-        new AlertDialog.Builder(this)
-            .setTitle("账号信息")
-            .setView(box)
-            .setPositiveButton("关闭", null)
-            .setNeutralButton("刷新资料", null)
-            .setNegativeButton(
-                "退出登录",
-                (d, w) ->
-                    new AlertDialog.Builder(this)
-                        .setTitle("退出当前账号？")
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton(
-                            "退出",
-                            (d2, w2) -> {
-                              credentials.clear();
-                              api.session = null;
-                              invalidateAccountState();
-                              if (player != null) {
-                                player.stop();
-                                player.clearMediaItems();
-                              }
-                              refreshMine();
-                            })
-                        .show())
-            .setOnDismissListener(d -> restoreCurrent())
-            .create();
-    dialog.show();
-    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ACCENT);
-    dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setTextColor(INK);
-    dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(DANGER);
-
-    Runnable refreshDialogText =
-        () -> {
-          if (dialog.isShowing() && api.session != null) {
-            infoView.setText(formatAccountDetails(api.session));
-          }
-        };
-    dialog
-        .getButton(AlertDialog.BUTTON_NEUTRAL)
-        .setOnClickListener(v -> syncAccountProfile(refreshDialogText, true));
-
-    syncAccountProfile(refreshDialogText, false);
+  private void confirmLogout() {
+    new AlertDialog.Builder(this)
+        .setTitle("退出当前账号？")
+        .setNegativeButton("取消", null)
+        .setPositiveButton(
+            "退出",
+            (d, w) -> {
+              credentials.clear();
+              api.session = null;
+              invalidateAccountState();
+              if (player != null) {
+                player.stop();
+                player.clearMediaItems();
+              }
+              if (screen != null && screen.route.equals("account")) {
+                goBack();
+              } else {
+                refreshMine();
+              }
+            })
+        .setOnDismissListener(d -> restoreCurrent())
+        .show();
   }
 
   private void login() {
@@ -3125,6 +3164,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     destroyed = true;
     cancel();
     downloads.removeListener(downloadListener);
+    if (updates != null) updates.detach();
     if (nowPlayingDialog != null && nowPlayingDialog.isShowing()) nowPlayingDialog.dismiss();
     handler.removeCallbacksAndMessages(null);
     worker.shutdownNow();
@@ -3136,6 +3176,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   protected void onResume() {
     super.onResume();
     resumed = true;
+    if (updates != null) updates.setResumed(true);
     if (screen != null && screen.route.equals("downloads")) {
       syncDownloadScreenRows(false);
     } else if (screen != null && screen.route.equals("mine")) {
@@ -3146,15 +3187,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   @Override
   protected void onPause() {
     resumed = false;
+    if (updates != null) updates.setResumed(false);
     super.onPause();
   }
 
   @Override
   public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
     super.onRequestPermissionsResult(request, permissions, results);
-    if (request == UpdateUi.NOTIFICATION_PERMISSION && updates != null) {
-      updates.explainInstallPermission();
-    }
   }
 
   @Override

@@ -79,6 +79,26 @@ public final class AppSettings {
         .apply();
   }
 
+  public void savePlaybackQuality(Protocol.PlaybackQuality quality) {
+    context
+        .getSharedPreferences(PREFS, 0)
+        .edit()
+        .putInt("playbackQuality", quality.ordinal())
+        .putBoolean("playbackQualityCustomized", true)
+        .apply();
+  }
+
+  public boolean isPlaybackQualityCustomized() {
+    return context.getSharedPreferences(PREFS, 0).getBoolean("playbackQualityCustomized", false);
+  }
+
+  public Protocol.PlaybackQuality effectivePlaybackQuality(Protocol.Session session) {
+    if (isPlaybackQualityCustomized()) {
+      return load().playbackQuality();
+    }
+    return Protocol.defaultPlaybackQuality(session);
+  }
+
   public static String readableLocation(String treeUri) {
     if (treeUri == null || treeUri.isEmpty()) return "未设置（首次下载时选择）";
     try {

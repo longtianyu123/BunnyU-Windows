@@ -6,8 +6,8 @@ android {
         applicationId 'net.bunnyu.android'
         minSdk 26
         targetSdk 36
-        versionCode 5
-        versionName '0.3.1'
+        versionCode 6
+        versionName '0.3.2'
         // Only for local upgrade-path verification; normal releases use the values above.
         if (project.hasProperty('upgradeTestCode')) {
             versionCode project.property('upgradeTestCode').toInteger()

@@ -170,4 +170,15 @@ public class UpdateTest {
                 signed(keys()),
                 Base64.getEncoder().encodeToString(keys().getPublic().getEncoded())));
   }
+
+  @Test
+  public void speedTrackerComputesSlidingWindowRateAndResetsCleanly() {
+    UpdateTransfer.SpeedTracker tracker = new UpdateTransfer.SpeedTracker();
+    assertEquals(0, tracker.onProgress(1000, 0));
+    assertEquals(2 * 1024 * 1024L, tracker.onProgress(1500, 1024 * 1024L));
+    assertEquals(2 * 1024 * 1024L, tracker.onProgress(2000, 2 * 1024 * 1024L));
+    // Fallback reset to 0 clears previous samples
+    assertEquals(0, tracker.onProgress(2200, 0));
+    assertEquals(512 * 1024L, tracker.onProgress(3200, 512 * 1024L));
+  }
 }
