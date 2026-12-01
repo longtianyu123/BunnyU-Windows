@@ -153,6 +153,67 @@ public class ProtocolTest {
   }
 
   @Test
+  public void activeVipAccountUnlocksVipChaptersWhileExpiredOrBuyoutStaysRestricted()
+      throws Exception {
+    long now = 1_796_000_000L;
+    var base = new Protocol.Session(8036341, "tok", "13800138000", "听友");
+
+    // Expired VIP (like userId=2 on live server: endDate < now, vipEndSeconds = 0)
+    var expiredProfile =
+        new JSONObject()
+            .put("code", 200)
+            .put(
+                "data",
+                new JSONObject()
+                    .put("id", 43593)
+                    .put("user_id", 8036341)
+                    .put("nickname", "听友")
+                    .put("endDate", now - 86400)
+                    .put("vipEndSeconds", 0));
+    var expiredSession = Protocol.account(expiredProfile, base, now);
+    assertFalse(expiredSession.hasVip(now));
+
+    var vipChapterJson =
+        new JSONObject(
+            "{\"album_sound_id\":8016,\"is_free\":1,\"is_vip\":1,\"is_svip\":0,\"is_buyout\":0,\"freeDuration\":0,\"soundInfo\":{\"name\":\"第二集\",\"duration\":631,\"url_mp3_normal\":\"https://cdn.example.com/ep2.mp3\"}}");
+    assertTrue(Protocol.chapter(vipChapterJson, expiredSession).locked());
+
+    // Active VIP (vipEndSeconds > 0)
+    var activeProfile =
+        new JSONObject()
+            .put("code", 200)
+            .put(
+                "data",
+                new JSONObject()
+                    .put("id", 43593)
+                    .put("user_id", 8036341)
+                    .put("nickname", "会员听友")
+                    .put("endDate", now + 30 * 86400L)
+                    .put("vipEndSeconds", 30 * 86400L));
+    var vipSession = Protocol.account(activeProfile, base, now);
+    assertTrue(vipSession.hasVip(now));
+    var unlockedVip = Protocol.chapter(vipChapterJson, vipSession.hasVip(now) ? new Protocol.Session(8036341, "tok", "", "会员听友", Long.MAX_VALUE / 2000, 0) : null);
+    assertFalse(unlockedVip.locked());
+    assertFalse(unlockedVip.trial());
+    assertTrue(unlockedVip.downloadable());
+
+    // Separate buyout-only chapter still requires explicit purchase even for VIP
+    var buyoutOnlyJson =
+        new JSONObject(
+            "{\"album_sound_id\":9001,\"is_vip\":0,\"is_buyout\":1,\"soundInfo\":{\"name\":\"买断章\",\"url_mp3_normal\":\"https://cdn.example.com/buy.mp3\"}}");
+    var activeRuntimeVip =
+        new Protocol.Session(
+            8036341,
+            "tok",
+            "13800138000",
+            "会员听友",
+            (System.currentTimeMillis() / 1000L) + 86400L,
+            0);
+    assertFalse(Protocol.chapter(vipChapterJson, activeRuntimeVip).locked());
+    assertTrue(Protocol.chapter(buyoutOnlyJson, activeRuntimeVip).locked());
+  }
+
+  @Test
   public void safeNameAndMagicAudioDetectionMatchWindows() {
     assertEquals("_CON", Protocol.safeName("CON"));
     assertEquals("第一集_测试", Protocol.safeName("第一集:测试..."));

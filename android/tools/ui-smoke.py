@@ -101,7 +101,7 @@ assert list_node is not None
 playable_title = None
 for row in list_node:
     row_texts = [n.get('text') for n in row.iter('node') if n.get('text')]
-    if row_texts and '未解锁' not in row_texts:
+    if row_texts and not any(x in row_texts for x in ('未解锁', 'VIP', 'SVIP', '付费')):
         playable_title = row_texts[0]
         break
 

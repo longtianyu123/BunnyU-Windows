@@ -68,6 +68,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private Screen screen;
   private int generation = 0;
   private boolean destroyed = false, busy = false, resumed = false;
+  private volatile boolean accountProfileSynced = false;
   private Future<?> pending;
   private UpdateUi updates;
 
@@ -742,9 +743,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     render(false);
     if ((route.equals("recommend") || route.equals("categories")) && !screen.loaded) {
       load(false);
-    } else if (route.equals("mine")
-        && api.session != null
-        && api.session.nickname().isEmpty()) {
+    } else if (route.equals("mine") && api.session != null && !accountProfileSynced) {
       syncAccountProfile(null, false);
     }
   }
@@ -1031,7 +1030,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                 && player.getCurrentMediaItem() != null
                 && e.key().equals(player.getCurrentMediaItem().mediaId);
         boolean isDimmed =
-            (e.kind().equals("chapter") && "未解锁".equals(e.meta()))
+            (e.kind().equals("chapter") && Protocol.chapter(e.raw(), api.session).locked())
                 || (e.kind().equals("batchChapter") && e.raw().optBoolean("disabled", false));
 
         if (isPlayingChapter) {
@@ -1075,7 +1074,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                   info.setCheckable(true);
                   info.setChecked("已勾选".equals(e.meta()));
                 } else if (e.kind().equals("chapter")
-                    && Protocol.chapter(e.raw()).downloadable()) {
+                    && Protocol.chapter(e.raw(), api.session).downloadable()) {
                   info.addAction(
                       new AccessibilityNodeInfo.AccessibilityAction(
                           AccessibilityNodeInfo.ACTION_LONG_CLICK, "下载章节"));
@@ -1117,7 +1116,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         long id = Protocol.number(e.raw(), "album_id", "albumId", "id");
         openAlbum(id, e.title());
       }
-      case "chapter" -> playFromAlbum(Protocol.chapter(e.raw()));
+      case "chapter" -> playFromAlbum(Protocol.chapter(e.raw(), api.session));
       case "batchChapter" -> toggleBatchItem(e);
       case "downloadRecord" -> showDownloadDetails(e.key());
       case "setting" -> handleSettingClick(e.key());
@@ -1138,7 +1137,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     if (e.kind().equals("chapter")) {
       long albumId = parseLong(screen.arg);
       AlbumCache cache = albumFolders.get(albumId);
-      Protocol.Chapter c = Protocol.chapter(e.raw());
+      Protocol.Chapter c = Protocol.chapter(e.raw(), api.session);
       List<Protocol.Chapter> all =
           cache != null && !cache.chapters.isEmpty() ? cache.chapters : List.of(c);
       openBatchDownloadScreen(albumId, screen.title, all, c.id());
@@ -1165,8 +1164,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   }
 
   private List<Protocol.Entry> chaptersToEntries(List<Protocol.Chapter> chapters) {
+    Protocol.Session curSession = api.session;
     List<Protocol.Entry> entries = new ArrayList<>(chapters.size());
-    for (Protocol.Chapter c : chapters) {
+    for (Protocol.Chapter rawChapter : chapters) {
+      Protocol.Chapter c = rawChapter.withSession(curSession);
       JSONObject raw = chapterToJson(c);
       entries.add(new Protocol.Entry("chapter:" + c.id(), c.title(), "", c.badge(), "chapter", raw));
     }
@@ -1186,8 +1187,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
               .put("url_flac", c.streams().lossless())
               .put("url", c.streams().original());
       JSONObject o = new JSONObject().put("id", c.id()).put("soundInfo", sound);
-      if (c.restricted()) o.put("is_vip", 1);
-      if (c.unlocked()) o.put("can_play_full", 1);
+      if (c.vipRequired()) o.put("is_vip", 1);
+      if (c.svipRequired()) o.put("is_svip", 1);
+      if (c.buyoutOrDemand()) o.put("is_buyout", 1);
+      if (c.feeFlag()) o.put("is_free", 1);
+      if (c.itemUnlocked()) o.put("can_play_full", 1);
       if (c.trialMs() > 0) o.put("freeDuration", c.trialMs() / 1000);
       return o;
     } catch (JSONException e) {
@@ -1305,6 +1309,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
   /** Continuous all-pages chapter loader matching BunnyU.Core ChapterDownloader.AllChaptersAsync. */
   private Page fetchAllChapters(long albumId) throws Exception {
+    if (api.session != null && !accountProfileSynced) {
+      ensureAccountSyncedBlocking();
+    }
     List<Protocol.Chapter> all = new ArrayList<>();
     Set<Long> ids = new HashSet<>();
     for (int page = 1; ; page++) {
@@ -1325,7 +1332,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       if (a == null) throw new JSONException("章节列表格式无法识别");
       int added = 0;
       for (int i = 0; i < a.length(); i++) {
-        Protocol.Chapter c = Protocol.chapter(a.getJSONObject(i));
+        Protocol.Chapter c = Protocol.chapter(a.getJSONObject(i), api.session);
         if (c.id() > 0 && ids.add(c.id())) {
           all.add(c);
           added++;
@@ -1407,7 +1414,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   }
 
   /** Queue playback with PlaybackQuality priority, trial clipping, and automatic next chapter. */
-  private void playFromAlbum(Protocol.Chapter target) {
+  private void playFromAlbum(Protocol.Chapter rawTarget) {
+    Protocol.Chapter target = rawTarget.withSession(api.session);
     if (player == null) {
       toast("播放服务尚未就绪");
       return;
@@ -1446,14 +1454,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       } else {
         int start = idx;
         while (start > 0) {
-          Protocol.Chapter prev = cache.chapters.get(start - 1);
+          Protocol.Chapter prev = cache.chapters.get(start - 1).withSession(api.session);
           if (prev.locked() || prev.trial() || prev.playUrl(pref.playbackQuality()).isEmpty()) break;
           start--;
         }
         List<MediaItem> queue = new ArrayList<>();
         int startIndexInQueue = 0;
         for (int i = start; i < cache.chapters.size(); i++) {
-          Protocol.Chapter ch = cache.chapters.get(i);
+          Protocol.Chapter ch = cache.chapters.get(i).withSession(api.session);
           if (ch.locked() || ch.trial()) break;
           String u = ch.playUrl(pref.playbackQuality());
           if (u.isEmpty()) break;
@@ -1537,7 +1545,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       long albumId, String albumName, List<Protocol.Chapter> chapters, Long singleChapterId) {
     batchAlbumId = albumId;
     batchAlbumName = albumName;
-    batchChapters = new ArrayList<>(chapters);
+    batchChapters = new ArrayList<>(chapters.size());
+    for (Protocol.Chapter c : chapters) batchChapters.add(c.withSession(api.session));
     batchCheckedIds.clear();
 
     Protocol.DownloadQuality q = settings.load().downloadQuality();
@@ -1728,6 +1737,10 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                   chapterName,
                   new Protocol.Streams("", dlUrl, dlUrl, dlUrl, dlUrl),
                   false,
+                  false,
+                  false,
+                  false,
+                  true,
                   true,
                   0,
                   0));
@@ -2650,6 +2663,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
   private void invalidateAccountState() {
     cancel();
+    accountProfileSynced = false;
     albumFolders.clear();
     rootCache.remove("recommend");
     Screen searchScreen = rootCache.get("search");
@@ -2658,6 +2672,26 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       searchScreen.page = 0;
       searchScreen.more = false;
       searchScreen.loaded = false;
+    }
+  }
+
+  private void ensureAccountSyncedBlocking() {
+    Protocol.Session target = api.session;
+    if (target == null) return;
+    try {
+      Protocol.Session updated = api.fetchAccount(target);
+      if (api.session != null && api.session.id() == target.id()) {
+        api.session = updated;
+        accountProfileSynced = true;
+        try {
+          Protocol.Session saved = credentials.load();
+          if (saved != null && saved.id() == updated.id()) {
+            credentials.save(updated);
+          }
+        } catch (Exception ignored) {
+        }
+      }
+    } catch (Exception ignored) {
     }
   }
 
@@ -2671,13 +2705,24 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
             runOnUiThread(
                 () -> {
                   if (destroyed || api.session == null || api.session.id() != target.id()) return;
+                  boolean vipChanged =
+                      api.session.hasVip() != updated.hasVip()
+                          || api.session.hasSvip() != updated.hasSvip();
                   api.session = updated;
+                  accountProfileSynced = true;
                   try {
                     Protocol.Session saved = credentials.load();
                     if (saved != null && saved.id() == updated.id()) {
                       credentials.save(updated);
                     }
                   } catch (Exception ignored) {
+                  }
+                  if (vipChanged && screen != null && screen.route.equals("chapters")) {
+                    AlbumCache cache = albumFolders.get(parseLong(screen.arg));
+                    if (cache != null && !cache.chapters.isEmpty()) {
+                      screen.rows = chaptersToEntries(cache.chapters);
+                      adapter.notifyDataSetChanged();
+                    }
                   }
                   refreshMine();
                   if (onUpdated != null) onUpdated.run();
@@ -2696,6 +2741,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     if (s == null) return "";
     StringBuilder sb = new StringBuilder();
     sb.append("账号名称：").append(s.displayName());
+    sb.append("\n会员状态：").append(s.vipDetailText());
     sb.append("\n账号 ID：").append(s.id());
     String masked = s.maskedMobile();
     if (!masked.isEmpty()) {
@@ -2760,9 +2806,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         .getButton(AlertDialog.BUTTON_NEUTRAL)
         .setOnClickListener(v -> syncAccountProfile(refreshDialogText, true));
 
-    if (api.session.nickname().isEmpty() || api.session.maskedMobile().isEmpty()) {
-      syncAccountProfile(refreshDialogText, false);
-    }
+    syncAccountProfile(refreshDialogText, false);
   }
 
   private void login() {

@@ -42,6 +42,8 @@ final class SessionStore {
             .put("token", s.token())
             .put("mobile", s.mobile())
             .put("name", s.nickname())
+            .put("vipExpireAt", s.vipExpireAt())
+            .put("svipExpireAt", s.svipExpireAt())
             .toString();
     String encrypted =
         Base64.getEncoder().encodeToString(c.getIV())
@@ -59,7 +61,7 @@ final class SessionStore {
       String[] parts = raw.split(":");
       Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
       c.init(
-          BdDecryptMode(),
+          Cipher.DECRYPT_MODE,
           key(),
           new GCMParameterSpec(128, Base64.getDecoder().decode(parts[0])));
       JSONObject o =
@@ -67,19 +69,21 @@ final class SessionStore {
               new String(
                   c.doFinal(Base64.getDecoder().decode(parts[1])),
                   java.nio.charset.StandardCharsets.UTF_8));
+      String token = o.getString("token");
+      long id = o.getLong("id");
+      long jwtUid = Protocol.extractJwtUserId(token);
+      if (jwtUid > 0) id = jwtUid;
       return new Protocol.Session(
-          o.getLong("id"),
-          o.getString("token"),
+          id,
+          token,
           o.optString("mobile", ""),
-          o.optString("nickname", o.optString("name", "")));
+          o.optString("nickname", o.optString("name", "")),
+          o.optLong("vipExpireAt", 0),
+          o.optLong("svipExpireAt", 0));
     } catch (Exception e) {
       clear();
       return null;
     }
-  }
-
-  private static int BdDecryptMode() {
-    return Cipher.DECRYPT_MODE;
   }
 
   void clear() {
