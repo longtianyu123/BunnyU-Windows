@@ -134,4 +134,124 @@ public class PlaybackInstrumentedTest {
       store.clear();
     }
   }
+
+  @Test
+  public void servicePersistsHistoryProgressAndResumesAtSavedPosition() throws Exception {
+    var instrumentation = InstrumentationRegistry.getInstrumentation();
+    Context context = instrumentation.getTargetContext();
+    context.getSharedPreferences("library", 0).edit().clear().commit();
+
+    File audio = new File(context.getCacheDir(), "resume-test.wav");
+    // 20 seconds of deterministic PCM audio (8kHz 16-bit mono)
+    int samples = 160000;
+    ByteBuffer wav = ByteBuffer.allocate(44 + samples * 2).order(ByteOrder.LITTLE_ENDIAN);
+    wav.put("RIFF".getBytes())
+        .putInt(36 + samples * 2)
+        .put("WAVEfmt ".getBytes())
+        .putInt(16)
+        .putShort((short) 1)
+        .putShort((short) 1)
+        .putInt(8000)
+        .putInt(16000)
+        .putShort((short) 2)
+        .putShort((short) 16)
+        .put("data".getBytes())
+        .putInt(samples * 2);
+    try (FileOutputStream out = new FileOutputStream(audio)) {
+      out.write(wav.array());
+    }
+
+    AtomicReference<com.google.common.util.concurrent.ListenableFuture<MediaController>> future =
+        new AtomicReference<>();
+    instrumentation.runOnMainSync(
+        () ->
+            future.set(
+                new MediaController.Builder(
+                        context,
+                        new SessionToken(context, new ComponentName(context, PlaybackService.class)))
+                    .buildAsync()));
+    MediaController player = future.get().get(10, TimeUnit.SECONDS);
+
+    try {
+      android.os.Bundle extras = new android.os.Bundle();
+      extras.putLong("albumId", 5001L);
+      extras.putLong("chapterId", 9001L);
+      extras.putLong("durationMs", 20_000L);
+      MediaItem item =
+          new MediaItem.Builder()
+              .setMediaId("chapter:9001")
+              .setUri(android.net.Uri.fromFile(audio))
+              .setMediaMetadata(
+                  new MediaMetadata.Builder()
+                      .setTitle("测试续播第二集")
+                      .setArtist("测试专辑")
+                      .setExtras(extras)
+                      .build())
+              .build();
+
+      CountDownLatch readyLatch = new CountDownLatch(1);
+      instrumentation.runOnMainSync(
+          () -> {
+            player.addListener(
+                new Player.Listener() {
+                  @Override
+                  public void onPlaybackStateChanged(int state) {
+                    if (state == Player.STATE_READY) readyLatch.countDown();
+                  }
+                });
+            player.setMediaItem(item);
+            player.prepare();
+            player.play();
+          });
+      assertTrue(readyLatch.await(10, TimeUnit.SECONDS));
+
+      // Seek to 7.5s and pause -> PlaybackService must persist exact progress to PlaybackHistory
+      instrumentation.runOnMainSync(
+          () -> {
+            player.seekTo(7500L);
+            player.pause();
+          });
+      Thread.sleep(300);
+
+      PlaybackHistory history = PlaybackHistory.get(context);
+      long savedResume = history.getChapterResumeMs(9001L, 20_000L);
+      assertTrue("Expected saved resume >= 7000ms, got " + savedResume, savedResume >= 7000L);
+      assertEquals(5001L, history.listAlbums().get(0).albumId());
+      assertEquals(9001L, history.listAlbums().get(0).chapterId());
+
+      // Clear player completely, then resume from savedResume
+      CountDownLatch resumedPlaying = new CountDownLatch(1);
+      instrumentation.runOnMainSync(
+          () -> {
+            player.stop();
+            player.clearMediaItems();
+            player.addListener(
+                new Player.Listener() {
+                  @Override
+                  public void onIsPlayingChanged(boolean playing) {
+                    if (playing) resumedPlaying.countDown();
+                  }
+                });
+            player.setMediaItems(java.util.List.of(item), 0, savedResume);
+            player.prepare();
+            player.play();
+          });
+      assertTrue(resumedPlaying.await(10, TimeUnit.SECONDS));
+
+      AtomicLong resumedPos = new AtomicLong();
+      instrumentation.runOnMainSync(() -> resumedPos.set(player.getCurrentPosition()));
+      assertTrue(
+          "Resumed position must continue from >= 7000ms, got " + resumedPos.get(),
+          resumedPos.get() >= 7000L);
+    } finally {
+      instrumentation.runOnMainSync(
+          () -> {
+            player.stop();
+            player.clearMediaItems();
+            player.release();
+          });
+      context.getSharedPreferences("library", 0).edit().clear().commit();
+      audio.delete();
+    }
+  }
 }

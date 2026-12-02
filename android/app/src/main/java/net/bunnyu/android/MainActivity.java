@@ -51,6 +51,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private Api api;
   private SessionStore credentials;
   private AppSettings settings;
+  private PlaybackHistory history;
   private DownloadEngine downloads;
   private MediaController player;
   private ListenableFuture<MediaController> controllerFuture;
@@ -71,6 +72,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private volatile boolean accountProfileSynced = false;
   private Future<?> pending;
   private UpdateUi updates;
+  private long pendingAutoPlayChapterId = 0;
+  private Runnable pendingPlayerAction = null;
 
   // Batch selection state
   private long batchAlbumId;
@@ -200,6 +203,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
 
     credentials = new SessionStore(this);
     settings = new AppSettings(this);
+    history = PlaybackHistory.get(this);
     downloads = DownloadEngine.get(this);
     downloads.addListener(downloadListener);
 
@@ -246,6 +250,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       screen = buildSettingsScreen();
     } else if (screen.route.equals("account")) {
       screen = api.session != null ? buildAccountScreen() : rootScreen("mine");
+    } else if (screen.route.equals("history")) {
+      screen.rows = buildHistoryRows();
+      screen.loaded = true;
     }
     render(false);
     if ((screen.route.equals("recommend")
@@ -278,6 +285,11 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                   }
                 });
             updatePlayerUi();
+            if (pendingPlayerAction != null) {
+              Runnable action = pendingPlayerAction;
+              pendingPlayerAction = null;
+              action.run();
+            }
           } catch (Exception e) {
             toast("播放服务启动失败");
           }
@@ -806,6 +818,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       if (cache != null && !cache.chapters.isEmpty()) {
         screen.rows = chaptersToEntries(cache.chapters);
       }
+    } else if (screen.route.equals("history")) {
+      screen.rows = buildHistoryRows();
     } else if (screen.route.equals("downloads")) {
       syncDownloadScreenRows(true);
     }
@@ -1153,6 +1167,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         long id = Protocol.number(e.raw(), "album_id", "albumId", "id");
         openAlbum(id, e.title());
       }
+      case "historyAlbum" -> openHistoryAlbum(e);
       case "chapter" -> playFromAlbum(Protocol.chapter(e.raw(), api.session));
       case "batchChapter" -> toggleBatchItem(e);
       case "downloadRecord" -> showDownloadDetails(e.key());
@@ -1187,19 +1202,59 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   }
 
   private void openAlbum(long albumId, String title) {
+    openAlbumWithFocus(albumId, title, "", 0L);
+  }
+
+  private void openAlbumWithFocus(
+      long albumId, String title, String focusKey, long autoPlayChapterId) {
     Screen s = new Screen(title, "chapters", String.valueOf(albumId));
     AlbumCache cached = albumFolders.get(albumId);
     if (cached != null && !cached.chapters.isEmpty()) {
       s.rows = chaptersToEntries(cached.chapters);
       s.loaded = true;
-      s.focus = cached.focus;
-      s.top = cached.top;
-      s.offset = cached.offset;
+      if (!focusKey.isEmpty()) {
+        s.focus = focusKey;
+        int idx = findEntryIndex(s.rows, focusKey);
+        if (idx >= 0) {
+          s.top = Math.max(0, idx - 2);
+          s.offset = 0;
+        }
+        cached.focus = focusKey;
+        cached.top = s.top;
+        cached.offset = 0;
+      } else {
+        s.focus = cached.focus;
+        s.top = cached.top;
+        s.offset = cached.offset;
+      }
       open(s);
       if (!s.focus.isEmpty()) render(true);
+      if (autoPlayChapterId > 0) {
+        autoPlayLoadedChapter(cached.chapters, autoPlayChapterId);
+      }
     } else {
+      if (!focusKey.isEmpty()) {
+        s.focus = focusKey;
+      }
       open(s);
+      pendingAutoPlayChapterId = autoPlayChapterId;
       load(false);
+    }
+  }
+
+  private int findEntryIndex(List<Protocol.Entry> rows, String key) {
+    for (int i = 0; i < rows.size(); i++) {
+      if (rows.get(i).key().equals(key)) return i;
+    }
+    return -1;
+  }
+
+  private void autoPlayLoadedChapter(List<Protocol.Chapter> chapters, long chapterId) {
+    for (Protocol.Chapter ch : chapters) {
+      if (ch.id() == chapterId) {
+        playFromAlbum(ch);
+        return;
+      }
     }
   }
 
@@ -1210,8 +1265,15 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     for (Protocol.Chapter rawChapter : chapters) {
       Protocol.Chapter c = rawChapter.withSession(curSession);
       JSONObject raw = chapterToJson(c);
+      String sub = "";
+      if (!c.locked() && !c.trial() && history != null) {
+        long resumeMs = history.getChapterResumeMs(c.id(), c.durationSec() * 1000L);
+        if (resumeMs > 0) {
+          sub = "上次听到 " + PlaybackHistory.formatTimeMs(resumeMs);
+        }
+      }
       entries.add(
-          new Protocol.Entry("chapter:" + c.id(), c.title(), "", c.badge(playQ), "chapter", raw));
+          new Protocol.Entry("chapter:" + c.id(), c.title(), sub, c.badge(playQ), "chapter", raw));
     }
     return entries;
   }
@@ -1260,6 +1322,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private void cancel() {
     generation++;
     busy = false;
+    pendingAutoPlayChapterId = 0;
+    pendingPlayerAction = null;
     if (pending != null) pending.cancel(true);
   }
 
@@ -1296,12 +1360,29 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                         target.page = 1;
                         target.more = false;
                         target.loaded = true;
+                        String desiredFocus =
+                            !target.focus.isEmpty() ? target.focus : cache.focus;
+                        if (!desiredFocus.isEmpty()) {
+                          target.focus = desiredFocus;
+                          cache.focus = desiredFocus;
+                          int idx = findEntryIndex(target.rows, desiredFocus);
+                          if (idx >= 0) {
+                            target.top = Math.max(0, idx - 2);
+                            target.offset = 0;
+                            cache.top = target.top;
+                            cache.offset = 0;
+                          }
+                        }
+                        long autoId = pendingAutoPlayChapterId;
+                        pendingAutoPlayChapterId = 0;
                         if (screen == target) {
                           updateEmptyState();
                           adapter.notifyDataSetChanged();
-                          if (!cache.focus.isEmpty()) {
-                            target.focus = cache.focus;
+                          if (!target.focus.isEmpty()) {
                             render(true);
+                          }
+                          if (autoId > 0) {
+                            autoPlayLoadedChapter(result.chapters, autoId);
                           }
                         }
                         return;
@@ -1455,17 +1536,28 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     return new Page(rows, List.of(), more);
   }
 
-  /** Queue playback with PlaybackQuality priority, trial clipping, and automatic next chapter. */
+  /** Queue playback with PlaybackQuality priority, trial clipping, resume, and auto-next. */
   private void playFromAlbum(Protocol.Chapter rawTarget) {
     Protocol.Chapter target = rawTarget.withSession(api.session);
     if (player == null) {
-      toast("播放服务尚未就绪");
+      pendingPlayerAction = () -> playFromAlbum(rawTarget);
       return;
     }
     if (target.locked()) {
       toast("该章节需会员或购买权限");
       return;
     }
+    flushLiveHistoryProgress();
+    String mediaId = "chapter:" + target.id();
+    if (player.getCurrentMediaItem() != null
+        && mediaId.equals(player.getCurrentMediaItem().mediaId)
+        && player.getPlaybackState() != Player.STATE_IDLE
+        && player.getPlaybackState() != Player.STATE_ENDED) {
+      if (!player.isPlaying()) player.play();
+      adapter.notifyDataSetChanged();
+      return;
+    }
+
     AppSettings.Values pref = settings.load();
     Protocol.PlaybackQuality playQ = settings.effectivePlaybackQuality(api.session);
     String targetUrl = target.playUrl(playQ);
@@ -1477,10 +1569,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     long albumId = parseLong(screen.arg);
     String albumTitle = screen.title;
     AlbumCache cache = albumFolders.get(albumId);
+    long durationMs = target.durationSec() * 1000L;
+    long resumeMs =
+        target.trial() || history == null ? 0L : history.getChapterResumeMs(target.id(), durationMs);
 
     if (target.trial() || cache == null || cache.chapters.isEmpty()) {
       player.setMediaItem(
-          buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()));
+          buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()),
+          resumeMs);
       player.prepare();
       player.play();
     } else {
@@ -1494,7 +1590,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       }
       if (idx < 0) {
         player.setMediaItem(
-            buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()));
+            buildMediaItem(target, targetUrl, albumId, albumTitle, pref.downloadQuality()),
+            resumeMs);
       } else {
         int start = idx;
         while (start > 0) {
@@ -1512,13 +1609,15 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
           if (i == idx) startIndexInQueue = queue.size();
           queue.add(buildMediaItem(ch, u, albumId, albumTitle, pref.downloadQuality()));
         }
-        player.setMediaItems(queue, startIndexInQueue, 0);
+        player.setMediaItems(queue, startIndexInQueue, resumeMs);
       }
       player.prepare();
       player.play();
     }
 
-    rememberHistory(albumId, albumTitle);
+    if (history != null && albumId > 0 && !target.trial()) {
+      history.saveProgress(albumId, albumTitle, target.id(), target.title(), resumeMs, durationMs);
+    }
     adapter.notifyDataSetChanged();
   }
 
@@ -1532,6 +1631,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     extras.putLong("albumId", albumId);
     extras.putLong("chapterId", c.id());
     extras.putBoolean("trial", c.trial());
+    if (c.durationSec() > 0) {
+      extras.putLong("durationMs", c.durationSec() * 1000L);
+    }
     String playFmt = Protocol.streamFormat(playUrl);
     if (!playFmt.isEmpty()) {
       extras.putString("format", playFmt);
@@ -1560,31 +1662,81 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     return item.build();
   }
 
-  private void rememberHistory(long albumId, String albumTitle) {
-    if (albumId <= 0) return;
-    try {
-      String idStr = String.valueOf(albumId);
-      JSONArray old = new JSONArray(getSharedPreferences("library", 0).getString("history", "[]"));
-      JSONArray a = new JSONArray();
-      a.put(new JSONObject().put("id", idStr).put("name", albumTitle));
-      for (int i = 0; i < old.length() && a.length() < 30; i++) {
-        JSONObject o = old.getJSONObject(i);
-        if (!o.optString("id").equals(idStr)) a.put(o);
-      }
-      getSharedPreferences("library", 0).edit().putString("history", a.toString()).apply();
-    } catch (Exception ignored) {
+  private void flushLiveHistoryProgress() {
+    if (history == null || player == null || player.getPlaybackState() != Player.STATE_READY) {
+      return;
     }
+    MediaItem cur = player.getCurrentMediaItem();
+    if (cur == null || cur.mediaId == null || !cur.mediaId.startsWith("chapter:")) return;
+    MediaMetadata meta = cur.mediaMetadata;
+    Bundle ex = meta.extras;
+    if (ex == null || ex.getBoolean("trial", false)) return;
+    long alId = ex.getLong("albumId", 0L);
+    long chId = ex.getLong("chapterId", 0L);
+    if (alId <= 0 || chId <= 0) return;
+    long dur = player.getDuration() > 0 ? player.getDuration() : ex.getLong("durationMs", 0L);
+    String chTitle = meta.title != null ? meta.title.toString() : "";
+    String alTitle = meta.artist != null ? meta.artist.toString() : "";
+    history.saveProgress(alId, alTitle, chId, chTitle, player.getCurrentPosition(), dur);
+  }
+
+  private List<Protocol.Entry> buildHistoryRows() {
+    flushLiveHistoryProgress();
+    List<PlaybackHistory.AlbumRecord> records =
+        history == null ? List.of() : history.listAlbums();
+    List<Protocol.Entry> rows = new ArrayList<>(records.size());
+    for (PlaybackHistory.AlbumRecord r : records) {
+      JSONObject raw = new JSONObject();
+      try {
+        raw.put("albumId", r.albumId())
+            .put("name", r.albumTitle())
+            .put("chapterId", r.chapterId());
+      } catch (JSONException ignored) {
+      }
+      rows.add(
+          new Protocol.Entry(
+              "history:" + r.albumId(),
+              r.albumTitle(),
+              r.chapterTitle(),
+              r.progressText(),
+              "historyAlbum",
+              raw));
+    }
+    return rows;
   }
 
   private void openHistory() {
     Screen s = new Screen("最近播放", "history", "");
     s.loaded = true;
-    try {
-      JSONArray a = new JSONArray(getSharedPreferences("library", 0).getString("history", "[]"));
-      s.rows = Protocol.albums(a);
-    } catch (Exception ignored) {
-    }
+    s.rows = buildHistoryRows();
     open(s);
+  }
+
+  private void openHistoryAlbum(Protocol.Entry e) {
+    flushLiveHistoryProgress();
+    long albumId = e.raw().optLong("albumId", 0L);
+    String albumTitle = e.title();
+    long chapterId = e.raw().optLong("chapterId", 0L);
+    if (albumId <= 0) return;
+    if (chapterId <= 0) {
+      openAlbum(albumId, albumTitle);
+      return;
+    }
+    String focusKey = "chapter:" + chapterId;
+    if (player != null
+        && player.getCurrentMediaItem() != null
+        && focusKey.equals(player.getCurrentMediaItem().mediaId)
+        && player.getPlaybackState() != Player.STATE_IDLE) {
+      if (player.getPlaybackState() == Player.STATE_ENDED) {
+        player.seekTo(0);
+      }
+      if (!player.isPlaying()) {
+        player.play();
+      }
+      openAlbumWithFocus(albumId, albumTitle, focusKey, 0L);
+      return;
+    }
+    openAlbumWithFocus(albumId, albumTitle, focusKey, chapterId);
   }
 
   // ==================== Batch / Single Chapter Download Selection ====================
@@ -3181,12 +3333,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       syncDownloadScreenRows(false);
     } else if (screen != null && screen.route.equals("mine")) {
       refreshMine();
+    } else if (screen != null && screen.route.equals("history")) {
+      screen.rows = buildHistoryRows();
+      adapter.notifyDataSetChanged();
     }
   }
 
   @Override
   protected void onPause() {
     resumed = false;
+    flushLiveHistoryProgress();
     if (updates != null) updates.setResumed(false);
     super.onPause();
   }
