@@ -741,6 +741,17 @@ public final class Protocol {
     return !p.endsWith(".m3u8") && !p.endsWith(".m3u");
   }
 
+  /** Maps a recommendation section title/tag to the server's paginated byCate filter query. */
+  public static String sectionFeedQuery(String title, String recommendText) {
+    String combined =
+        ((title == null ? "" : title) + " " + (recommendText == null ? "" : recommendText)).trim();
+    if (combined.contains("会员")) return "type=3";
+    if (combined.contains("独播") || combined.contains("独家")) return "type=1";
+    if (combined.contains("连载") || combined.contains("新剧")) return "status=2";
+    if (combined.contains("完结")) return "status=1";
+    return "type=0";
+  }
+
   static String decode(String value) throws Exception {
     byte[] bytes = Base64.getDecoder().decode(value);
     if (bytes.length < 32 || (bytes.length - 16) % 16 != 0)

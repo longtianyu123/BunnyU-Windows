@@ -278,4 +278,15 @@ public class ProtocolTest {
     assertEquals("2.50 MB/s", Protocol.formatSpeed((long) (2.5 * 1024 * 1024)));
     assertEquals("512 KB/s", Protocol.formatSpeed(512 * 1024L));
   }
+
+  @Test
+  public void sectionFeedQueryMapsCuratedSectionsToPaginatedServerFilters() {
+    assertEquals("type=3", Protocol.sectionFeedQuery("会员热播", "会员专享「高分热播」"));
+    assertEquals("type=3", Protocol.sectionFeedQuery("会员专享「沉浸剧场」", ""));
+    assertEquals("type=1", Protocol.sectionFeedQuery("独家首发「全网独播」", ""));
+    assertEquals("status=2", Protocol.sectionFeedQuery("连载新剧", ""));
+    assertEquals("status=1", Protocol.sectionFeedQuery("完结佳作", ""));
+    assertEquals("type=0", Protocol.sectionFeedQuery("横幅推荐", "/"));
+    assertEquals("type=0", Protocol.sectionFeedQuery("百万收藏「口碑神剧」", ""));
+  }
 }

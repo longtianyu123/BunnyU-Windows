@@ -75,7 +75,7 @@ tap(sections[0])
 time.sleep(0.8)
 tree = settle()
 album_texts = texts(tree)
-albums = [t for t in album_texts if t not in {'‹ 返回', sections[0]}]
+albums = [t for t in album_texts if t not in {'‹ 返回', '刷新', sections[0]}]
 assert albums, 'No albums in section'
 
 tap(albums[0])

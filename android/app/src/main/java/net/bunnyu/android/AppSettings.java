@@ -99,6 +99,18 @@ public final class AppSettings {
     return Protocol.defaultPlaybackQuality(session);
   }
 
+  public int pageSize() {
+    return clamp(context.getSharedPreferences(PREFS, 0).getInt("pageSize", 50), 10, 100);
+  }
+
+  public void savePageSize(int size) {
+    context
+        .getSharedPreferences(PREFS, 0)
+        .edit()
+        .putInt("pageSize", clamp(size, 10, 100))
+        .apply();
+  }
+
   public static String readableLocation(String treeUri) {
     if (treeUri == null || treeUri.isEmpty()) return "未设置（首次下载时选择）";
     try {

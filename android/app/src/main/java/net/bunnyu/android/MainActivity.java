@@ -256,6 +256,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     }
     render(false);
     if ((screen.route.equals("recommend")
+            || screen.route.equals("section")
             || screen.route.equals("categories")
             || screen.route.equals("chapters"))
         && !screen.loaded) {
@@ -675,7 +676,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       syncAccountProfile(null, true);
     } else if (screen.route.equals("chapters")) {
       load(false);
-    } else if (Set.of("recommend", "categories", "category", "search").contains(screen.route)) {
+    } else if (Set.of("recommend", "section", "categories", "category", "search")
+        .contains(screen.route)) {
       if (screen.route.equals("search") && screen.arg.isEmpty()) return;
       load(false);
     }
@@ -843,7 +845,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
       backBtn.setVisibility(back.isEmpty() && screen.isRoot() ? View.GONE : View.VISIBLE);
 
       boolean canRefresh =
-          Set.of("recommend", "categories", "category", "chapters", "account")
+          Set.of("recommend", "section", "categories", "category", "chapters", "account")
               .contains(screen.route);
       headerRefreshBtn.setVisibility(canRefresh ? View.VISIBLE : View.GONE);
 
@@ -1154,11 +1156,16 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         load(false);
       }
       case "section" -> {
-        Screen s = new Screen(e.title(), "section", "");
         try {
-          s.rows = Protocol.albums(e.raw().getJSONArray("children"));
-          s.loaded = true;
+          JSONArray children = e.raw().optJSONArray("children");
+          if (children == null) children = new JSONArray();
+          String query =
+              Protocol.sectionFeedQuery(e.title(), Protocol.text(e.raw(), "recommend_text"));
+          JSONObject spec = new JSONObject().put("query", query).put("seed", children);
+          Screen s = new Screen(e.title(), "section", spec.toString());
+          s.rows = Protocol.albums(children);
           open(s);
+          load(false);
         } catch (Exception ex) {
           toast("栏目内容无法解析");
         }
@@ -1388,6 +1395,7 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                         return;
                       }
 
+                      boolean wasEmpty = target.rows.isEmpty();
                       Set<String> keys = new HashSet<>();
                       List<Protocol.Entry> merged =
                           append ? new ArrayList<>(target.rows) : new ArrayList<>();
@@ -1407,7 +1415,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                       if (screen == target) {
                         updateEmptyState();
                         adapter.notifyDataSetChanged();
-                        if (!append) list.setSelection(0);
+                        if (!append && (wasEmpty || !target.route.equals("section"))) {
+                          list.setSelection(0);
+                        }
                       }
                     });
               } catch (Exception e) {
@@ -1474,12 +1484,107 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   }
 
   private Page fetch(Screen s, int page) throws Exception {
+    int pageSize = settings.pageSize();
+    List<Protocol.Entry> rows = new ArrayList<>();
+    boolean more = false;
+
+    if (s.route.equals("recommend")) {
+      if (page == 1) {
+        String recUrl =
+            Api.CONTENT
+                + "v1/album/audioDramaRecPage?userId="
+                + (api.session == null ? 0 : api.session.id());
+        Object recData = Protocol.data(api.get(recUrl));
+        JSONArray sections = ((JSONObject) recData).getJSONArray("data");
+        for (int i = 0; i < sections.length(); i++) {
+          JSONObject o = sections.getJSONObject(i);
+          JSONArray children = o.optJSONArray("children");
+          String meta = children != null && children.length() > 0 ? "更多" : "";
+          rows.add(
+              new Protocol.Entry(
+                  "section:" + i, Protocol.text(o, "title"), "", meta, "section", o));
+        }
+        try {
+          String feedUrl =
+              Api.CONTENT
+                  + "v1/album/index/byCate?type=0&page=1&pageSize="
+                  + pageSize
+                  + api.user();
+          JSONObject feedObj = (JSONObject) Protocol.data(api.get(feedUrl));
+          JSONArray feedArr = feedObj.optJSONArray("data");
+          if (feedArr != null && feedArr.length() > 0) {
+            long total = Protocol.number(feedObj, "total");
+            String hdr = total > 0 ? "全部推荐（共 " + total + " 部）" : "全部推荐";
+            rows.add(new Protocol.Entry("hdr_rec_all", hdr, "", "", "header", new JSONObject()));
+            rows.addAll(Protocol.albums(feedArr));
+            more = total > 0 ? pageSize < total : feedArr.length() >= pageSize;
+          }
+        } catch (Exception ignored) {
+          more = true;
+        }
+      } else {
+        String feedUrl =
+            Api.CONTENT
+                + "v1/album/index/byCate?type=0&page="
+                + page
+                + "&pageSize="
+                + pageSize
+                + api.user();
+        JSONObject feedObj = (JSONObject) Protocol.data(api.get(feedUrl));
+        JSONArray feedArr = feedObj.optJSONArray("data");
+        if (feedArr == null) feedArr = new JSONArray();
+        rows.addAll(Protocol.albums(feedArr));
+        long total = Protocol.number(feedObj, "total");
+        more =
+            feedArr.length() > 0
+                && (total > 0 ? (long) page * pageSize < total : feedArr.length() >= pageSize);
+      }
+      return new Page(rows, List.of(), more);
+    }
+
+    if (s.route.equals("section")) {
+      String query = "type=0";
+      JSONArray seed = null;
+      try {
+        if (s.arg != null && s.arg.startsWith("{")) {
+          JSONObject spec = new JSONObject(s.arg);
+          query = spec.optString("query", "type=0");
+          seed = spec.optJSONArray("seed");
+        } else if (s.arg != null && !s.arg.isEmpty()) {
+          query = s.arg;
+        }
+      } catch (Exception ignored) {
+      }
+      Set<String> seenKeys = new HashSet<>();
+      if (page == 1 && seed != null) {
+        for (Protocol.Entry e : Protocol.albums(seed)) {
+          if (seenKeys.add(e.key())) rows.add(e);
+        }
+      }
+      String feedUrl =
+          Api.CONTENT
+              + "v1/album/index/byCate?"
+              + query
+              + "&page="
+              + page
+              + "&pageSize="
+              + pageSize
+              + api.user();
+      JSONObject feedObj = (JSONObject) Protocol.data(api.get(feedUrl));
+      JSONArray feedArr = feedObj.optJSONArray("data");
+      if (feedArr == null) feedArr = new JSONArray();
+      for (Protocol.Entry e : Protocol.albums(feedArr)) {
+        if (seenKeys.add(e.key())) rows.add(e);
+      }
+      long total = Protocol.number(feedObj, "total");
+      more =
+          feedArr.length() > 0
+              && (total > 0 ? (long) page * pageSize < total : feedArr.length() >= pageSize);
+      return new Page(rows, List.of(), more);
+    }
+
     String url =
         switch (s.route) {
-          case "recommend" ->
-              Api.CONTENT
-                  + "v1/album/audioDramaRecPage?userId="
-                  + (api.session == null ? 0 : api.session.id());
           case "categories" -> Api.AUTH + "v1/album/search/condition";
           case "category" ->
               Api.CONTENT
@@ -1487,7 +1592,8 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                   + Api.encode(s.arg)
                   + "&page="
                   + page
-                  + "&pageSize=20"
+                  + "&pageSize="
+                  + pageSize
                   + api.user();
           case "search" ->
               Api.CONTENT
@@ -1495,21 +1601,13 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
                   + Api.encode(s.arg)
                   + "&page="
                   + page
-                  + "&pageSize=20"
+                  + "&pageSize="
+                  + pageSize
                   + api.user();
           default -> throw new IllegalArgumentException("未知页面");
         };
     Object data = Protocol.data(api.get(url));
-    List<Protocol.Entry> rows = new ArrayList<>();
-    boolean more = false;
-    if (s.route.equals("recommend")) {
-      JSONArray a = ((JSONObject) data).getJSONArray("data");
-      for (int i = 0; i < a.length(); i++) {
-        JSONObject o = a.getJSONObject(i);
-        rows.add(
-            new Protocol.Entry("section:" + i, Protocol.text(o, "title"), "", "", "section", o));
-      }
-    } else if (s.route.equals("categories")) {
+    if (s.route.equals("categories")) {
       JSONArray a = ((JSONObject) data).getJSONArray("cond");
       for (int i = 0; i < a.length(); i++) {
         JSONObject condition = a.getJSONObject(i);
@@ -1531,7 +1629,9 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
         rows.addAll(Protocol.albums(new JSONArray().put(o.getJSONObject("album"))));
       rows.addAll(Protocol.albums(a));
       long total = Protocol.number(o, "albumTotal", "total");
-      more = a.length() > 0 && (total > 0 ? page * 20 < total : a.length() >= 20);
+      more =
+          a.length() > 0
+              && (total > 0 ? (long) page * pageSize < total : a.length() >= pageSize);
     }
     return new Page(rows, List.of(), more);
   }
@@ -2195,6 +2295,14 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
     s.rows.add(new Protocol.Entry("hdr_general", "常规", "", "", "header", new JSONObject()));
     s.rows.add(
         new Protocol.Entry(
+            "pageSize",
+            "每页加载条数",
+            "推荐、分类与搜索单次加载数量",
+            settings.pageSize() + " 条",
+            "setting",
+            new JSONObject()));
+    s.rows.add(
+        new Protocol.Entry(
             "dlLocation",
             "下载保存位置",
             AppSettings.readableLocation(v.downloadTreeUri()),
@@ -2264,6 +2372,21 @@ public final class MainActivity extends androidx.activity.ComponentActivity {
   private void handleSettingClick(String key) {
     AppSettings.Values v = settings.load();
     switch (key) {
+      case "pageSize" -> {
+        int[] sizes = {20, 30, 50, 80, 100};
+        String[] labels = {"20 条", "30 条", "50 条（默认）", "80 条", "100 条"};
+        new AlertDialog.Builder(this)
+            .setTitle("每页加载条数")
+            .setItems(
+                labels,
+                (d, i) -> {
+                  settings.savePageSize(sizes[i]);
+                  rootCache.remove("recommend");
+                  refreshSettingsInPlace();
+                })
+            .setOnDismissListener(d -> restoreCurrent())
+            .show();
+      }
       case "dlLocation" -> requestDownloadFolder(false);
       case "concurrency" -> {
         String[] labels = {"1 个", "2 个", "3 个", "4 个", "5 个"};
